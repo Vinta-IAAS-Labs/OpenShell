@@ -1,6 +1,8 @@
 ---
 name: create-github-issue
 description: Create GitHub issues using the gh CLI. Use when the user wants to create a new issue, report a bug, request a feature, or create a task in GitHub. Trigger keywords - create issue, new issue, file bug, report bug, feature request, github issue.
+metadata:
+  internal: true
 ---
 
 # Create GitHub Issue
@@ -17,22 +19,27 @@ This project uses YAML form issue templates. When creating issues, match the tem
 
 ### Bug Reports
 
-Do not add a type label automatically. The body must include an **Agent Diagnostic** section — this is required by the template and enforced by project convention. Apply area or topic labels only when they are clearly known.
+Do not add a type label automatically. Confirm that the human operator personally uses OpenShell and directly encountered the problem or needs the feature for a specific use case. If that first-hand attestation or concrete use case is missing, ask for it before creating the issue. Frame the issue entirely in terms of OpenShell. The body must include a **User Story**, **Problem Statement**, **Impact / Why This Matters**, and **Acceptance Criteria**, followed by bug-specific reproduction steps using only OpenShell deployments and environment details. Do not install third-party tools to demonstrate reproducibility. Logs are optional and must be concise and redacted. If the issue suggests a change to configuration, CLI, SDK, or other user experience, include a notional example of the proposed interaction for human review. Inspect current repository labels before applying any; use only labels whose meaning is clear.
 
 ```bash
 gh issue create \
   --title "bug: <concise description>" \
   --body "$(cat <<'EOF'
-## Agent Diagnostic
+## User Story
 
-<Paste the output from the agent's investigation. What skills were loaded?
-What was found? What was tried?>
+I use OpenShell for <specific use case>. I directly encountered or need <specific behavior> so that <outcome>.
 
-## Description
+## Problem Statement
 
-**Actual behavior:** <what happened>
+<Summarize what is broken or missing in OpenShell's current behavior and when the issue occurs>
 
-**Expected behavior:** <what should happen>
+## Impact / Why This Matters
+
+<Explain the consequences for users, the current workaround, and why that workaround is insufficient>
+
+## Acceptance Criteria
+
+- [ ] <observable outcome that demonstrates the bug is fixed>
 
 ## Reproduction Steps
 
@@ -41,55 +48,76 @@ What was found? What was tried?>
 
 ## Environment
 
-- OS: <os>
-- Docker: <version>
 - OpenShell: <version>
+- OS: <os>
+- Runtime, deployment, or integration: <relevant details>
+
+## Suggested UX (if applicable)
+
+<Notional OpenShell CLI, configuration, SDK, or other interaction>
 
 ## Logs
 
-```
-<relevant output>
-```
+<Optional minimal, redacted output>
 EOF
 )"
 ```
 
 ### Feature Requests
 
-Do not add a type label automatically. The body must include a **Proposed Design** — not a "please build this" request. Apply area or topic labels only when they are clearly known.
+Do not add a type label automatically. Confirm that the human operator personally uses OpenShell and directly encountered the problem or needs the feature for a specific use case. If that first-hand attestation or concrete use case is missing, ask for it before creating the issue. Frame the issue entirely in terms of OpenShell. The body must include a **User Story**, **Problem Statement**, **Impact / Why This Matters**, **Proposed Design**, **Acceptance Criteria**, and **Alternatives Considered**. The proposed design should define the user-facing workflow and externally observable behavior without prescribing internal implementation. Agent investigation is optional. If the issue suggests a change to configuration, CLI, SDK, or other user experience, include a notional example of the proposed interaction for human review. Inspect current repository labels before applying any; use only labels whose meaning is clear.
 
 ```bash
 gh issue create \
   --title "feat: <concise description>" \
   --body "$(cat <<'EOF'
+## User Story
+
+I use OpenShell for <specific use case>. I directly encountered or need <specific behavior> so that <outcome>.
+
 ## Problem Statement
 
-<What problem does this solve? Why does it matter?>
+<Summarize the capability or behavior missing from OpenShell today>
+
+## Impact / Why This Matters
+
+<Explain what users must do today, why it is insufficient, and the operational cost, risk, blocked workflow, or adoption barrier>
 
 ## Proposed Design
 
-<How should this work? Describe the system behavior, components involved,
-and user-facing interface.>
+<The desired user-facing workflow and externally observable behavior, without prescribing internal implementation>
+
+## Suggested UX (if applicable)
+
+<Notional OpenShell CLI, configuration, SDK, or other interaction>
+
+## Acceptance Criteria
+
+- [ ] <specific, observable outcome>
 
 ## Alternatives Considered
 
-<What other approaches were evaluated? Why is this design better?>
+<Other OpenShell workflows considered, including relevant middleware, interceptors, providers, or other extension points, and why the proposal better serves the use case. Prefer an applicable extension when it satisfies the use case; running another service alone is not a reason to dismiss it.>
 
 ## Agent Investigation
 
-<If the agent explored the codebase to assess feasibility, paste findings here.>
+<Optional findings from codebase exploration>
 EOF
 )"
 ```
 
 ### Tasks
 
-For internal tasks that don't fit bug/feature templates:
+For internal tasks that do not fit bug/feature templates, still obtain the operator's first-hand OpenShell use case before creating the issue:
 
 ```bash
 gh issue create \
   --title "<type>: <description>" \
   --body "$(cat <<'EOF'
+## User Story
+
+<I personally use OpenShell for this specific case and directly need this work because...>
+
 ## Description
 
 <Clear description of the work>
@@ -107,6 +135,10 @@ EOF
 
 GitHub built-in issue types (`Bug`, `Feature`, `Task`) should come from the matching issue template when possible, or be set manually afterward. Do not try to emulate them through labels.
 
+Follow the [accepted-work definition](../../../CONTRIBUTING.md#accepted-work) and [Label Discovery](../../../CONTRIBUTING.md#label-discovery). A direct request authorizes the requested phase; maintainers control issue disposition and roadmap decisions.
+
+Use [`/label-issue`](../../agents/labeler/skills/label-issue/SKILL.md) for classification after acceptance; see [Labeling and Notifications](../../../CONTRIBUTING.md#labeling-and-notifications).
+
 ## Useful Options
 
 | Option              | Description                        |
@@ -114,7 +146,6 @@ GitHub built-in issue types (`Bug`, `Feature`, `Task`) should come from the matc
 | `--title, -t`       | Issue title (required)             |
 | `--body, -b`        | Issue description                  |
 | `--label, -l`       | Add label (can use multiple times) |
-| `--assignee, -a`    | Assign to user                     |
 | `--milestone, -m`   | Add to milestone                   |
 | `--project, -p`     | Add to project                     |
 | `--web`             | Open in browser after creation     |
@@ -131,5 +162,5 @@ Created issue [#123](https://github.com/OWNER/REPO/issues/123)
 
 Use the issue number to:
 
-- Reference in commits: `git commit -m "Fix validation error (fixes #123)"`
-- Create a branch following project convention: `<issue-number>-<description>/<username>`
+- Reference in signed-off Conventional Commits: `git commit --signoff -m "fix(cli): validate empty requests (fixes #123)"`
+- Create a branch following Branch Names in `CONTRIBUTING.md`.

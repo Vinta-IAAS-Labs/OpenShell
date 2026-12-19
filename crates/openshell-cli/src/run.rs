@@ -3,1743 +3,234 @@
 
 //! CLI command implementations.
 
+pub use crate::commands::common::{
+    PolicyGetView, parse_credential_expiry_cli_value, parse_env_from_pairs, parse_env_pairs,
+    parse_key_value_pairs, parse_secret_material_env_pairs, warn_credential_env_vars,
+};
+use crate::commands::common::{
+    ProvisioningDisplay, ProvisioningStep, confirm_global_setting_delete,
+    confirm_global_setting_takeover, format_epoch_ms, format_optional_epoch_ms,
+    format_setting_value, format_timestamp, handle_platform_progress_event,
+    is_provisioning_progress_event, non_empty_or, parse_cli_setting_value, parse_duration_to_ms,
+    phase_name, print_policy_merge_warnings, print_sandbox_header, print_sandbox_policy,
+    provisioning_blocker_message, provisioning_timeout_message, scrub_git_env, short_hash,
+    truncate_status_field,
+};
+pub use crate::commands::gateway::{
+    gateway_add, gateway_info, gateway_info_not_configured, gateway_list, gateway_login,
+    gateway_logout, gateway_remove, gateway_select, gateway_status, gateway_use,
+};
+
+use crate::commands::provider::fetch_provider_profile_catalog;
+pub use crate::commands::provider::{
+    ProviderCreateCredentialSource, ProviderCreateOptions, ProviderRefreshConfigInput,
+    ProviderUpdateOptions, ensure_required_providers, provider_create,
+    provider_create_with_options, provider_delete, provider_get, provider_list,
+    provider_list_profiles, provider_list_profiles_text, provider_profile_delete,
+    provider_profile_describe, provider_profile_describe_text, provider_profile_export,
+    provider_profile_export_text, provider_profile_import, provider_profile_lint,
+    provider_profile_update, provider_refresh_config, provider_refresh_delete,
+    provider_refresh_inline_secrets, provider_refresh_status, provider_rotate, provider_update,
+    sandbox_provider_attach, sandbox_provider_detach, sandbox_provider_list,
+};
+pub use crate::commands::provider::{ProviderRefreshAuthorizeArgs, provider_refresh_authorize};
+pub use crate::commands::provider_readiness::{ProviderWaitOptions, sandbox_provider_status};
+pub use crate::commands::secret::{
+    SecretCreateInput, SecretEndpointsInput, SecretUpdateInput, SecretValueSource, secret_create,
+    secret_delete, secret_get, secret_list, secret_update, secret_update_endpoints,
+};
+
+use crate::color::Colorize;
+use crate::policy_update::build_policy_update_plan;
 use crate::tls::{
-    TlsOptions, build_rustls_config, grpc_client, grpc_inference_client, require_tls_materials,
+    GrpcClient, TlsOptions, grpc_client, owner_replica, retry_unrouted, routed_to, with_owner_hint,
 };
-use bytes::Bytes;
-use dialoguer::{Confirm, Select, theme::ColorfulTheme};
 use futures::StreamExt;
-use http_body_util::Full;
-use hyper::{Request, StatusCode};
-use hyper_rustls::HttpsConnectorBuilder;
-use hyper_util::{client::legacy::Client, rt::TokioExecutor};
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
-use miette::{IntoDiagnostic, Result, WrapErr};
+use miette::{IntoDiagnostic, Result, WrapErr, miette};
 use openshell_bootstrap::{
-    DeployOptions, GatewayMetadata, RemoteOptions, clear_active_gateway, container_name,
-    extract_host_from_ssh_destination, get_gateway_metadata, list_gateways, load_active_gateway,
-    remove_gateway_metadata, resolve_ssh_hostname, save_active_gateway, save_last_sandbox,
-    store_gateway_metadata,
+    GatewayMetadata, clear_last_sandbox_if_matches, get_gateway_metadata, save_last_sandbox,
 };
+use openshell_core::create_retry::{
+    AlreadyExistsPlan, CleanupPhase, HolderProvenance, RetryPlan, cleanup_wait_delay,
+    plan_already_exists, plan_retry, retry_stopped_suffix,
+};
+use openshell_core::net::set_tcp_nodelay_best_effort;
 use openshell_core::proto::{
-    ApproveAllDraftChunksRequest, ApproveDraftChunkRequest, ClearDraftChunksRequest,
-    CreateProviderRequest, CreateSandboxRequest, DeleteProviderRequest, DeleteSandboxRequest,
-    GetClusterInferenceRequest, GetDraftHistoryRequest, GetDraftPolicyRequest, GetProviderRequest,
-    GetSandboxLogsRequest, GetSandboxPolicyStatusRequest, GetSandboxRequest, HealthRequest,
-    ListProvidersRequest, ListSandboxPoliciesRequest, ListSandboxesRequest, PolicyStatus, Provider,
-    RejectDraftChunkRequest, Sandbox, SandboxPhase, SandboxPolicy, SandboxSpec, SandboxTemplate,
-    SetClusterInferenceRequest, UpdateProviderRequest, UpdateSandboxPolicyRequest,
-    WatchSandboxRequest,
+    ApproveAllDraftChunksRequest, ApproveDraftChunkRequest, BeginRootfsTarStagingRequest,
+    ClearDraftChunksRequest, CreateSandboxRequest, CreateSandboxTemplateRequest,
+    CreateSshSessionRequest, DeleteSandboxRequest, DeleteSandboxTemplateRequest,
+    DeleteServiceRequest, DeletionOutcome, EndpointResult, EndpointStatus, ExecSandboxRequest,
+    ExposeServiceRequest, GetCurrentUserRequest, GetDraftHistoryRequest, GetDraftPolicyRequest,
+    GetGatewayConfigRequest, GetSandboxConfigRequest, GetSandboxConfigResponse,
+    GetSandboxLogsRequest, GetSandboxPolicyStatusRequest, GetSandboxRequest,
+    GetSandboxTemplateRequest, GetServiceRequest, GpuResourceRequirements,
+    ListSandboxPoliciesRequest, ListSandboxTemplatesRequest, ListSandboxesRequest,
+    ListServicesRequest, PolicySource, PolicyStatus, RejectDraftChunkRequest, ResourceRequirements,
+    ResumeSandboxRequest, RevokeSshSessionRequest, Sandbox, SandboxCondition, SandboxPhase,
+    SandboxPolicy, SandboxResources, SandboxResponse, SandboxRestartPolicy, SandboxServiceExposure,
+    SandboxServiceLevel, SandboxSpec, SandboxStartup, SandboxTemplate, SandboxWorkloadConfig,
+    SandboxWorkloadTemplate, SandboxWorkloadTemplateSpec, ServiceAuthorizationMode,
+    ServiceBackendHttpVersion, ServiceEndpointResponse, SettingScope, StartSandboxRequest,
+    StopSandboxRequest, SuspendSandboxRequest, TcpForwardFrame, TcpForwardInit, TcpRelayTarget,
+    UpdateConfigRequest, WatchSandboxRequest, exec_sandbox_event, tcp_forward_init,
 };
-use openshell_providers::{
-    ProviderRegistry, detect_provider_from_command, normalize_provider_type,
-};
-use owo_colors::OwoColorize;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{IsTerminal, Write};
+use openshell_core::rpc_error::{MUTATION_LOCK_TIMEOUT, decode_details, is_mutation_lock_timeout};
+use openshell_core::settings;
+use openshell_core::{ObjectId, ObjectName, ObjectWorkspace};
+use prost::Message;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::io::{ErrorKind, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
+use tonic::metadata::AsciiMetadataValue;
 use tonic::{Code, Status};
+
+const PROVISIONAL_CONTAINER_EXIT_RECONCILIATION_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn proto_timestamp_ms(timestamp: Option<&prost_types::Timestamp>) -> i64 {
+    timestamp
+        .and_then(|value| openshell_core::time::timestamp_to_millis(value).ok())
+        .unwrap_or_default()
+}
+
+fn proto_execution_timeout(timeout_seconds: u32) -> Result<Option<prost_types::Duration>> {
+    if timeout_seconds == 0 {
+        return Ok(None);
+    }
+    openshell_core::time::duration_from_std(Duration::from_secs(timeout_seconds.into()))
+        .map(Some)
+        .into_diagnostic()
+}
 
 // Re-export SSH functions for backward compatibility
 pub use crate::ssh::{Editor, print_ssh_config};
 pub use crate::ssh::{
-    sandbox_connect, sandbox_connect_editor, sandbox_exec, sandbox_forward, sandbox_ssh_proxy,
+    sandbox_connect, sandbox_connect_editor, sandbox_exec, sandbox_forward,
     sandbox_ssh_proxy_by_name, sandbox_sync_down, sandbox_sync_up, sandbox_sync_up_files,
 };
 pub use openshell_core::forward::{
-    find_forward_by_port, list_forwards, stop_forward, stop_forwards_for_sandbox,
+    ForwardSpec, find_forward_by_port, list_forwards, stop_forward, stop_forwards_for_sandbox,
 };
 
-/// Convert a sandbox phase integer to a human-readable string.
-fn phase_name(phase: i32) -> &'static str {
-    match SandboxPhase::try_from(phase) {
-        Ok(SandboxPhase::Unspecified) => "Unspecified",
-        Ok(SandboxPhase::Provisioning) => "Provisioning",
-        Ok(SandboxPhase::Ready) => "Ready",
-        Ok(SandboxPhase::Error) => "Error",
-        Ok(SandboxPhase::Deleting) => "Deleting",
-        Ok(SandboxPhase::Unknown) | Err(_) => "Unknown",
-    }
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SandboxUploadPlan {
+    GitFilteredFile {
+        local_path: PathBuf,
+        git_basename: String,
+    },
+    GitAware {
+        base_dir: PathBuf,
+        files: Vec<String>,
+    },
+    Regular,
 }
 
-fn ready_false_condition_message(
-    status: Option<&openshell_core::proto::SandboxStatus>,
-) -> Option<String> {
-    let condition = status?.conditions.iter().find(|condition| {
-        condition.r#type == "Ready" && condition.status.eq_ignore_ascii_case("false")
-    })?;
-
-    if condition.message.is_empty() {
-        if condition.reason.is_empty() {
-            None
-        } else {
-            Some(condition.reason.clone())
-        }
-    } else if condition.reason.is_empty() {
-        Some(condition.message.clone())
-    } else {
-        Some(format!("{}: {}", condition.reason, condition.message))
-    }
+enum ProgressOutput {
+    Interactive(ProvisioningDisplay),
+    Plain,
+    Silent,
 }
 
-fn provisioning_timeout_message(
-    timeout_secs: u64,
-    requested_gpu: bool,
-    condition_message: Option<&str>,
-) -> String {
-    let mut message = format!("sandbox provisioning timed out after {timeout_secs}s");
-
-    if let Some(condition_message) = condition_message.filter(|msg| !msg.is_empty()) {
-        message.push_str(". Last reported status: ");
-        message.push_str(condition_message);
-    }
-
-    if requested_gpu {
-        message.push_str(
-            ". Hint: this may be because the available GPU is already in use by another sandbox.",
-        );
-    }
-
-    message
-}
-
-/// Format milliseconds since Unix epoch as a `YYYY-MM-DD HH:MM:SS` UTC string.
-fn format_epoch_ms(ms: i64) -> String {
-    use std::time::UNIX_EPOCH;
-
-    let Ok(ms_u64) = u64::try_from(ms) else {
-        return "-".to_string();
-    };
-    let Ok(time) = UNIX_EPOCH
-        .checked_add(Duration::from_millis(ms_u64))
-        .ok_or(())
-    else {
-        return "-".to_string();
-    };
-    let Ok(dur) = time.duration_since(UNIX_EPOCH) else {
-        return "-".to_string();
-    };
-
-    let secs = dur.as_secs();
-    let days = secs / 86400;
-    let time_of_day = secs % 86400;
-    let hours = time_of_day / 3600;
-    let minutes = (time_of_day % 3600) / 60;
-    let seconds = time_of_day % 60;
-
-    // Convert days since epoch to year-month-day using a basic civil calendar algorithm.
-    let (y, m, d) = civil_from_days(days);
-    format!("{y:04}-{m:02}-{d:02} {hours:02}:{minutes:02}:{seconds:02}")
-}
-
-/// Convert days since 1970-01-01 to (year, month, day).
-/// Algorithm from Howard Hinnant's `chrono`-compatible date library.
-fn civil_from_days(days: u64) -> (i64, u64, u64) {
-    let z = days.cast_signed() + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097).cast_unsigned();
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe.cast_signed() + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
-}
-
-/// Known provisioning steps derived from Kubernetes events and sandbox lifecycle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum ProvisioningStep {
-    /// Sandbox CRD created, waiting for pod to be scheduled.
-    RequestingSandbox,
-    /// Pulling the sandbox container image.
-    PullingSandboxImage,
-    /// Container is starting up.
-    StartingSandbox,
-}
-
-impl ProvisioningStep {
-    /// Human-readable label for a completed step.
-    fn completed_label(self) -> &'static str {
+impl ProgressOutput {
+    fn as_interactive_mut(&mut self) -> Option<&mut ProvisioningDisplay> {
         match self {
-            Self::RequestingSandbox => "Sandbox allocated",
-            Self::PullingSandboxImage => "Image pulled",
-            Self::StartingSandbox => "Sandbox ready",
+            Self::Interactive(d) => Some(d),
+            _ => None,
         }
     }
 
-    /// Human-readable label for an in-progress step (shown on the spinner).
-    fn active_label(self) -> &'static str {
+    fn as_interactive(&self) -> Option<&ProvisioningDisplay> {
         match self {
-            Self::RequestingSandbox => "Requesting sandbox...",
-            Self::PullingSandboxImage => "Pulling image...",
-            Self::StartingSandbox => "Starting sandbox...",
-        }
-    }
-}
-
-/// Kubernetes event reason codes we care about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KubeEventReason {
-    Scheduled,
-    Pulling,
-    Pulled,
-    Started,
-}
-
-/// Map a Kubernetes event reason string to an enum.
-fn parse_kube_event_reason(reason: &str) -> Option<KubeEventReason> {
-    match reason {
-        "Scheduled" => Some(KubeEventReason::Scheduled),
-        "Pulling" => Some(KubeEventReason::Pulling),
-        "Pulled" => Some(KubeEventReason::Pulled),
-        "Started" => Some(KubeEventReason::Started),
-        _ => None,
-    }
-}
-
-/// Live-updating display showing a provisioning step checklist with spinner.
-///
-/// Completed steps are printed as static `✓ Step` lines.  The current
-/// in-progress step is shown on a spinner with elapsed time.
-struct ProvisioningDisplay {
-    mp: MultiProgress,
-    spinner: ProgressBar,
-    /// Blank line below the spinner so progress doesn't sit flush against
-    /// the bottom of the terminal.
-    spacer: ProgressBar,
-    /// Steps that have been completed, in order.
-    completed_steps: Vec<ProvisioningStep>,
-    /// Progress bars for completed steps (so they can be cleared).
-    completed_bars: Vec<ProgressBar>,
-    /// The currently active step label (shown on the spinner).
-    active_label: String,
-    /// Detail text shown next to the active step (e.g. image name).
-    active_detail: String,
-    /// When the current active step started (for elapsed time).
-    step_start: Instant,
-}
-
-impl ProvisioningDisplay {
-    fn new() -> Self {
-        let mp = MultiProgress::new();
-
-        let spinner = mp.add(ProgressBar::new_spinner());
-        spinner.set_style(
-            ProgressStyle::with_template("{spinner:.cyan} {msg} ({elapsed})")
-                .unwrap_or_else(|_| ProgressStyle::default_spinner()),
-        );
-        spinner.enable_steady_tick(Duration::from_millis(120));
-
-        // Always keep a blank line below the spinner so the progress area
-        // doesn't sit flush against the bottom of the terminal.
-        let spacer = mp.add(ProgressBar::new(0));
-        spacer.set_style(
-            ProgressStyle::with_template("{msg}").unwrap_or_else(|_| ProgressStyle::default_bar()),
-        );
-        spacer.set_message("");
-
-        let now = Instant::now();
-        Self {
-            mp,
-            spinner,
-            spacer,
-            completed_steps: Vec::new(),
-            completed_bars: Vec::new(),
-            active_label: ProvisioningStep::RequestingSandbox
-                .active_label()
-                .to_string(),
-            active_detail: String::new(),
-            step_start: now,
+            Self::Interactive(d) => Some(d),
+            _ => None,
         }
     }
 
-    /// Record a completed provisioning step.
-    ///
-    /// The step is printed as a static `✓` line and the spinner advances
-    /// to the next expected state.
-    fn complete_step(&mut self, step: ProvisioningStep) {
-        self.complete_step_with_label(step, step.completed_label());
-    }
-
-    /// Record a completed provisioning step with a custom label.
-    fn complete_step_with_label(&mut self, step: ProvisioningStep, label: &str) {
-        // Don't duplicate steps we've already printed.
-        if self.completed_steps.contains(&step) {
-            return;
-        }
-        self.completed_steps.push(step);
-
-        let elapsed = self.step_start.elapsed();
-        let elapsed_str = format_elapsed(elapsed);
-
-        // Use a progress bar instead of println so we can clear it later.
-        let bar = self.mp.insert_before(&self.spinner, ProgressBar::new(0));
-        bar.set_style(
-            ProgressStyle::with_template("{msg}").unwrap_or_else(|_| ProgressStyle::default_bar()),
-        );
-        bar.set_message(format!(
-            "{} {} {}",
-            "\u{2713}".green().bold(),
-            label,
-            elapsed_str.dimmed()
-        ));
-        bar.finish();
-        self.completed_bars.push(bar);
-
-        // Reset step timer for the next step.
-        self.step_start = Instant::now();
-        self.spinner.reset_elapsed();
-        self.active_detail.clear();
-    }
-
-    /// Set the active (in-progress) step shown on the spinner.
-    fn set_active(&mut self, label: &str) {
-        self.active_label = label.to_string();
-        self.active_detail.clear();
-        // Reset the spinner's elapsed time for the new step.
-        self.spinner.reset_elapsed();
-        self.step_start = Instant::now();
-        self.update_spinner();
-    }
-
-    /// Set the active step from a known provisioning step enum.
-    fn set_active_step(&mut self, step: ProvisioningStep) {
-        self.set_active(step.active_label());
-    }
-
-    /// Set detail text shown alongside the active step (e.g. image name).
-    fn set_active_detail(&mut self, detail: &str) {
-        self.active_detail = detail.to_string();
-        self.update_spinner();
-    }
-
-    fn update_spinner(&self) {
-        let msg = if self.active_detail.is_empty() {
-            self.active_label.clone()
-        } else {
-            format!("{} {}", self.active_label, self.active_detail.dimmed())
-        };
-        self.spinner.set_message(msg);
-    }
-
-    /// Finish with an error message shown on the last step line.
-    fn finish_error(&self, msg: &str) {
-        let _ = self
-            .mp
-            .println(format!("{} {}", "\u{2717}".red().bold(), msg.red()));
-        self.spinner.finish_and_clear();
-    }
-
-    /// Print a line above the progress bars (for static header content).
-    fn println(&self, msg: &str) {
-        let _ = self.mp.println(msg);
-    }
-
-    /// Clear all progress output (spinner, spacer, and completed step lines).
-    fn clear(&mut self) {
-        self.spacer.finish_and_clear();
-        self.spinner.finish_and_clear();
-        for bar in &self.completed_bars {
-            bar.finish_and_clear();
-        }
+    fn is_plain(&self) -> bool {
+        matches!(self, Self::Plain)
     }
 }
 
-/// Format a duration as a compact elapsed time string, e.g. `(3s)` or `(1m 12s)`.
-fn format_elapsed(d: Duration) -> String {
-    let secs = d.as_secs();
-    if secs < 60 {
-        format!("({secs}s)")
+fn aggregate_delete_failures(resource: &str, failures: &[String]) -> Result<()> {
+    if failures.is_empty() {
+        Ok(())
     } else {
-        let mins = secs / 60;
-        let rem = secs % 60;
-        format!("({mins}m {rem}s)")
+        Err(miette!(
+            "failed to delete {} {}{}: {}",
+            failures.len(),
+            resource,
+            if failures.len() == 1 { "" } else { "s" },
+            failures.join(", ")
+        ))
     }
 }
 
-/// Format a total elapsed time for non-interactive mode timestamps.
-fn format_timestamp(d: Duration) -> String {
-    let secs = d.as_secs_f64();
-    format!("[{secs:.1}s]")
+#[derive(Debug, Clone)]
+struct CurrentUserView {
+    subject: String,
+    display_name: Option<String>,
+    roles: Vec<String>,
+    scopes: Vec<String>,
+    identity_provider: String,
 }
 
-/// Extract image size in bytes from a Kubernetes Pulled event message.
-/// Example: "Successfully pulled image ... Image size: 620405524 bytes."
-fn extract_image_size(message: &str) -> Option<u64> {
-    let size_prefix = "Image size: ";
-    let start = message.find(size_prefix)? + size_prefix.len();
-    let rest = &message[start..];
-    let end = rest.find(' ')?;
-    rest[..end].parse().ok()
-}
-
-/// Format bytes as a human-readable string (e.g., "620 MB").
-fn format_bytes(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = 1024 * KB;
-    const GB: u64 = 1024 * MB;
-
-    if bytes >= GB {
-        format!("{:.1} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{} MB", bytes / MB)
-    } else if bytes >= KB {
-        format!("{} KB", bytes / KB)
-    } else {
-        format!("{} B", bytes)
-    }
-}
-
-fn print_sandbox_header(sandbox: &Sandbox, display: Option<&ProvisioningDisplay>) {
-    let lines = [
-        String::new(),
-        format!(
-            "{} {}",
-            "Created sandbox:".cyan().bold(),
-            sandbox.name.bold()
-        ),
-        String::new(),
-    ];
-    match display {
-        Some(d) => {
-            for line in lines {
-                d.println(&line);
-            }
-        }
-        None => {
-            for line in lines {
-                println!("{line}");
-            }
-        }
-    }
-}
-
-const CLUSTER_DEPLOY_LOG_LINES: usize = 15;
-
-/// Return the current terminal width, falling back to 80 columns.
-fn term_width() -> usize {
-    crossterm::terminal::size()
-        .map(|(w, _)| w as usize)
-        .unwrap_or(80)
-}
-
-/// Build a horizontal rule of `─` characters with an optional centered label.
-fn horizontal_rule(label: Option<&str>, width: usize) -> String {
-    match label {
-        Some(text) => {
-            let text_with_pad = format!(" {text} ");
-            let text_len = text_with_pad.len();
-            if width <= text_len {
-                return text_with_pad;
-            }
-            let remaining = width - text_len;
-            let left = remaining / 2;
-            let right = remaining - left;
-            format!("{}{}{}", "─".repeat(left), text_with_pad, "─".repeat(right),)
-        }
-        None => "─".repeat(width),
-    }
-}
-
-/// Truncate a string to fit within the given column width.
-///
-/// If the string is longer than `max_width`, it is cut and an ellipsis (`…`)
-/// is appended so the total visible width equals `max_width`.
-fn truncate_to_width(s: &str, max_width: usize) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    // Fast path: ASCII-only check via byte length (covers the vast majority of log lines).
-    if s.len() <= max_width {
-        return s.to_string();
-    }
-    // The string is longer than the budget. We need to truncate.
-    // Walk by chars to handle multi-byte UTF-8 correctly.
-    let mut end = 0;
-    for (count, (idx, ch)) in s.char_indices().enumerate() {
-        if count + 1 > max_width.saturating_sub(1) {
-            break;
-        }
-        end = idx + ch.len_utf8();
-    }
-    format!("{}…", &s[..end])
-}
-
-struct GatewayDeployLogPanel {
-    mp: MultiProgress,
-    status: String,
-    progress: Option<String>,
-    current_step: Option<String>,
-    spinner: ProgressBar,
-    /// Blank line below the spinner so progress doesn't sit flush against the
-    /// bottom of the terminal.
-    spacer: ProgressBar,
-    completed_steps: Vec<ProgressBar>,
-    top_border: Option<ProgressBar>,
-    log_lines: Vec<ProgressBar>,
-    bottom_border: Option<ProgressBar>,
-    buffer: VecDeque<String>,
-}
-
-impl GatewayDeployLogPanel {
-    fn new(_name: &str, _location: &str) -> Self {
-        let mp = MultiProgress::new();
-
-        let spinner = mp.add(ProgressBar::new_spinner());
-        spinner.set_style(
-            ProgressStyle::with_template("{spinner:.cyan} {msg}")
-                .unwrap_or_else(|_| ProgressStyle::default_spinner()),
-        );
-        spinner.enable_steady_tick(Duration::from_millis(120));
-
-        // Keep a blank line below the spinner so it doesn't sit flush
-        // against the bottom of the terminal.
-        let spacer = mp.add(ProgressBar::new(0));
-        spacer.set_style(
-            ProgressStyle::with_template("{msg}").unwrap_or_else(|_| ProgressStyle::default_bar()),
-        );
-        spacer.set_message("");
-
-        let panel = Self {
-            mp,
-            status: "Starting".to_string(),
-            progress: None,
-            current_step: None,
-            spinner,
-            spacer,
-            completed_steps: Vec::new(),
-            top_border: None,
-            log_lines: Vec::with_capacity(CLUSTER_DEPLOY_LOG_LINES),
-            bottom_border: None,
-            buffer: VecDeque::with_capacity(CLUSTER_DEPLOY_LOG_LINES),
-        };
-        panel.update_spinner_message();
-        panel
-    }
-
-    fn push_log(&mut self, line: String) {
-        let line = line.trim().to_string();
-        if line.is_empty() {
-            return;
-        }
-
-        if let Some(status) = line.strip_prefix("[status] ") {
-            self.handle_status(status.to_string());
-            return;
-        }
-
-        if let Some(detail) = line.strip_prefix("[progress] ") {
-            self.handle_progress(detail.to_string());
-            return;
-        }
-
-        self.ensure_log_panel();
-
-        if self.buffer.len() == CLUSTER_DEPLOY_LOG_LINES {
-            self.buffer.pop_front();
-        }
-        self.buffer.push_back(line);
-        self.render();
-    }
-
-    fn handle_status(&mut self, status: String) {
-        if is_progress_status(&status) {
-            self.handle_progress(status);
-            return;
-        }
-
-        if let Some(previous_step) = self.current_step.replace(status.clone()) {
-            self.push_completed_step(&previous_step, true);
-        }
-
-        self.status = status;
-        self.progress = None;
-        self.update_spinner_message();
-    }
-
-    fn handle_progress(&mut self, detail: String) {
-        self.progress = Some(detail);
-        self.update_spinner_message();
-    }
-
-    fn ensure_log_panel(&mut self) {
-        if self.top_border.is_some() {
-            return;
-        }
-
-        let line_style =
-            ProgressStyle::with_template("{msg}").unwrap_or_else(|_| ProgressStyle::default_bar());
-
-        let width = term_width();
-
-        let top_border = self.mp.add(ProgressBar::new(0));
-        top_border.set_style(line_style.clone());
-        top_border.set_message(
-            horizontal_rule(Some("Gateway Logs"), width)
-                .cyan()
-                .to_string(),
-        );
-
-        for _ in 0..CLUSTER_DEPLOY_LOG_LINES {
-            let line = self.mp.add(ProgressBar::new(0));
-            line.set_style(line_style.clone());
-            line.set_message(String::new());
-            self.log_lines.push(line);
-        }
-
-        let bottom_border = self.mp.add(ProgressBar::new(0));
-        bottom_border.set_style(line_style);
-        bottom_border.set_message(horizontal_rule(None, width).cyan().to_string());
-
-        self.top_border = Some(top_border);
-        self.bottom_border = Some(bottom_border);
-    }
-
-    fn push_completed_step(&mut self, step: &str, success: bool) {
-        if step.is_empty() {
-            return;
-        }
-
-        let symbol = if success {
-            "✓".green().bold().to_string()
-        } else {
-            "x".red().bold().to_string()
-        };
-
-        let line_style =
-            ProgressStyle::with_template("{msg}").unwrap_or_else(|_| ProgressStyle::default_bar());
-        let bar = self.mp.insert_before(&self.spinner, ProgressBar::new(0));
-        bar.set_style(line_style);
-        bar.set_message(format!("{symbol} {step}"));
-        self.completed_steps.push(bar);
-    }
-
-    fn update_spinner_message(&self) {
-        let msg = if let Some(detail) = &self.progress {
-            format!("{} ({})", self.status, detail.dimmed())
-        } else {
-            self.status.clone()
-        };
-        self.spinner.set_message(msg);
-    }
-
-    fn finish_success(&mut self) {
-        if let Some(step) = self.current_step.take() {
-            self.push_completed_step(&step, true);
-        }
-        // Keep completed step checkmarks visible, clear the log panel.
-        for bar in &self.completed_steps {
-            bar.finish();
-        }
-        self.clear_log_panel();
-        self.spinner.finish_and_clear();
-        self.spacer.finish_and_clear();
-    }
-
-    fn finish_failure(&mut self) {
-        if let Some(step) = self.current_step.take() {
-            self.push_completed_step(&step, false);
-        }
-        // On failure, preserve everything (including logs) for debugging.
-        for bar in &self.completed_steps {
-            bar.finish();
-        }
-        if let Some(top_border) = &self.top_border {
-            top_border.finish();
-        }
-        for bar in &self.log_lines {
-            bar.finish();
-        }
-        if let Some(bottom_border) = &self.bottom_border {
-            bottom_border.finish();
-        }
-        self.spinner.finish_and_clear();
-        self.spacer.finish_and_clear();
-    }
-
-    /// Clear the container log panel from the terminal output.
-    fn clear_log_panel(&self) {
-        if let Some(top_border) = &self.top_border {
-            top_border.finish_and_clear();
-        }
-        for bar in &self.log_lines {
-            bar.finish_and_clear();
-        }
-        if let Some(bottom_border) = &self.bottom_border {
-            bottom_border.finish_and_clear();
-        }
-    }
-
-    fn render(&self) {
-        let width = term_width();
-        for (idx, bar) in self.log_lines.iter().enumerate() {
-            let line = self.buffer.get(idx).map(String::as_str).unwrap_or_default();
-            bar.set_message(truncate_to_width(line, width));
-        }
-    }
-}
-
-fn is_progress_status(status: &str) -> bool {
-    status.starts_with("Exported ")
-        || status.starts_with("Downloading:")
-        || status.starts_with("Extracting:")
-}
-
-/// Show gateway status.
-#[allow(clippy::branches_sharing_code)]
-pub async fn gateway_status(gateway_name: &str, server: &str, tls: &TlsOptions) -> Result<()> {
-    println!("{}", "Server Status".cyan().bold());
-    println!();
-    println!("  {} {}", "Gateway:".dimmed(), gateway_name);
-    println!("  {} {}", "Server:".dimmed(), server);
-    if tls.is_bearer_auth() {
-        println!("  {} Edge (bearer token)", "Auth:".dimmed());
-    }
-
-    // Try to connect and get health
-    match grpc_client(server, tls).await {
-        Ok(mut client) => match client.health(HealthRequest {}).await {
-            Ok(response) => {
-                let health = response.into_inner();
-                println!("  {} {}", "Status:".dimmed(), "Connected".green());
-                println!("  {} {}", "Version:".dimmed(), health.version);
-            }
-            Err(e) => {
-                if let Some(status) = http_health_check(server, tls).await? {
-                    if status.is_success() {
-                        println!("  {} {}", "Status:".dimmed(), "Connected (HTTP)".yellow());
-                        println!("  {} {}", "HTTP: ".dimmed(), status);
-                        println!("  {} {}", "gRPC error:".dimmed(), e);
-                    } else {
-                        println!("  {} {}", "Status:".dimmed(), "Error".red());
-                        println!("  {} {}", "HTTP:".dimmed(), status);
-                        println!("  {} {}", "gRPC error:".dimmed(), e);
-                    }
-                } else {
-                    println!("  {} {}", "Status:".dimmed(), "Error".red());
-                    println!("  {} {}", "Error:".dimmed(), e);
-                }
-            }
-        },
-        Err(e) => {
-            if let Some(status) = http_health_check(server, tls).await? {
-                if status.is_success() {
-                    println!("  {} {}", "Status:".dimmed(), "Connected (HTTP)".yellow());
-                    println!("  {} {}", "HTTP:".dimmed(), status);
-                    println!("  {} {}", "gRPC error:".dimmed(), e);
-                } else {
-                    println!("  {} {}", "Status:".dimmed(), "Disconnected".red());
-                    println!("  {} {}", "HTTP:".dimmed(), status);
-                    println!("  {} {}", "Error:".dimmed(), e);
-                }
-            } else {
-                println!("  {} {}", "Status:".dimmed(), "Disconnected".red());
-                println!("  {} {}", "Error:".dimmed(), e);
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Set the active gateway.
-pub fn gateway_use(name: &str) -> Result<()> {
-    // Verify the gateway exists
-    get_gateway_metadata(name).ok_or_else(|| {
-        miette::miette!(
-            "No gateway metadata found for '{name}'.\n\
-              Deploy a gateway first with: openshell gateway start --name {name}\n\
-              Or list available gateways: openshell gateway select"
-        )
-    })?;
-
-    save_active_gateway(name)?;
-    eprintln!("{} Active gateway set to '{name}'", "✓".green().bold());
-    Ok(())
-}
-
-pub fn gateway_select(name: Option<&str>, gateway_flag: &Option<String>) -> Result<()> {
-    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    gateway_select_with(name, gateway_flag, interactive, |gateways, default| {
-        let prompt = format!(
-            "Select a gateway\n{}",
-            format_gateway_select_header(gateways)
-        );
-        let items = format_gateway_select_items(gateways);
-        Select::with_theme(&ColorfulTheme::default())
-            .with_prompt(prompt)
-            .items(&items)
-            .default(default)
-            .report(false)
-            .interact_opt()
-            .into_diagnostic()
-            .map(|selection| selection.map(|index| gateways[index].name.clone()))
-    })
-}
-
-fn format_gateway_select_header(gateways: &[GatewayMetadata]) -> String {
-    let (name_width, endpoint_width, type_width) = gateway_select_column_widths(gateways);
-    format!(
-        "  {:<name_width$}  {:<endpoint_width$}  {:<type_width$}  {}",
-        "NAME".bold(),
-        "ENDPOINT".bold(),
-        "TYPE".bold(),
-        "AUTH".bold(),
-    )
-}
-
-fn format_gateway_select_items(gateways: &[GatewayMetadata]) -> Vec<String> {
-    let (name_width, endpoint_width, type_width) = gateway_select_column_widths(gateways);
-
-    gateways
-        .iter()
-        .map(|gateway| {
-            format!(
-                "{:<name_width$}  {:<endpoint_width$}  {:<type_width$}  {}",
-                gateway.name,
-                gateway.gateway_endpoint,
-                gateway_type_label(gateway),
-                gateway_auth_label(gateway),
-            )
-        })
-        .collect()
-}
-
-fn gateway_select_column_widths(gateways: &[GatewayMetadata]) -> (usize, usize, usize) {
-    let name_width = gateways
-        .iter()
-        .map(|gateway| gateway.name.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-    let endpoint_width = gateways
-        .iter()
-        .map(|gateway| gateway.gateway_endpoint.len())
-        .max()
-        .unwrap_or(8)
-        .max(8);
-    let type_width = gateways
-        .iter()
-        .map(|gateway| gateway_type_label(gateway).len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-
-    (name_width, endpoint_width, type_width)
-}
-
-fn gateway_type_label(gateway: &GatewayMetadata) -> &'static str {
-    match gateway.auth_mode.as_deref() {
-        Some("cloudflare_jwt") => "cloud",
-        _ if gateway.is_remote => "remote",
-        _ => "local",
-    }
-}
-
-fn gateway_auth_label(gateway: &GatewayMetadata) -> &str {
-    gateway.auth_mode.as_deref().unwrap_or("unknown")
-}
-
-fn gateway_select_with<F>(
-    name: Option<&str>,
-    gateway_flag: &Option<String>,
-    interactive: bool,
-    choose_gateway: F,
-) -> Result<()>
-where
-    F: FnOnce(&[GatewayMetadata], usize) -> Result<Option<String>>,
-{
-    if let Some(name) = name {
-        return gateway_use(name);
-    }
-
-    let gateways = list_gateways()?;
-    if gateways.is_empty() || !interactive {
-        gateway_list(gateway_flag)?;
-        if !gateways.is_empty() {
-            eprintln!();
-            eprintln!(
-                "Select a gateway with: {}",
-                "openshell gateway select <name>".dimmed()
-            );
-        }
-        return Ok(());
-    }
-
-    let active = gateway_flag.clone().or_else(load_active_gateway);
-    let default = active
-        .as_deref()
-        .and_then(|name| gateways.iter().position(|gateway| gateway.name == name))
-        .unwrap_or(0);
-
-    if let Some(name) = choose_gateway(&gateways, default)? {
-        gateway_use(&name)?;
-    } else {
-        eprintln!("{} Gateway selection cancelled", "!".yellow());
-    }
-
-    Ok(())
-}
-
-/// Register an existing gateway.
-///
-/// Without extra flags the gateway is treated as an edge-authenticated (cloud)
-/// gateway and a browser is opened for authentication.
-///
-/// Pass `remote` (SSH destination) to register a remote mTLS gateway, or
-/// `local = true` for a local mTLS gateway. In both cases the CLI extracts
-/// mTLS certificates from the running container automatically.
-///
-/// An `ssh://` endpoint (e.g., `ssh://user@host:8080`) is shorthand for
-/// `--remote user@host` with the gateway endpoint derived from the URL.
-pub async fn gateway_add(
-    endpoint: &str,
-    name: Option<&str>,
-    remote: Option<&str>,
-    ssh_key: Option<&str>,
-    local: bool,
-) -> Result<()> {
-    // If the endpoint starts with ssh://, parse it into an SSH destination
-    // and a gateway endpoint automatically.  The host is resolved via
-    // `ssh -G` so that SSH config aliases map to the real hostname/IP.
-    // e.g. ssh://drew@spark:8080 -> remote="drew@spark", endpoint="https://<resolved>:8080"
-    let (endpoint, remote) = if endpoint.starts_with("ssh://") {
-        if local {
-            return Err(miette::miette!(
-                "Cannot use --local with an ssh:// endpoint.\n\
-                 ssh:// implies a remote gateway."
-            ));
-        }
-        if remote.is_some() {
-            return Err(miette::miette!(
-                "Cannot use --remote with an ssh:// endpoint.\n\
-                 The SSH destination is already embedded in the URL."
-            ));
-        }
-        let parsed = url::Url::parse(endpoint)
-            .map_err(|e| miette::miette!("Invalid ssh:// URL '{endpoint}': {e}"))?;
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| miette::miette!("ssh:// URL must include a hostname: {endpoint}"))?;
-        let port = parsed
-            .port()
-            .ok_or_else(|| miette::miette!("ssh:// URL must include a port: {endpoint}"))?;
-
-        let ssh_dest = if parsed.username().is_empty() {
-            host.to_string()
-        } else {
-            format!("{}@{host}", parsed.username())
-        };
-        // Resolve the SSH host alias (e.g. ~/.ssh/config HostName) so the
-        // endpoint uses the actual hostname/IP that matches the TLS certificate
-        // SANs — consistent with the `gateway start` path.
-        let resolved = resolve_ssh_hostname(host);
-        let https_endpoint = format!("https://{resolved}:{port}");
-
-        (https_endpoint, Some(ssh_dest))
-    } else {
-        // Normalise the endpoint: ensure it has a scheme.
-        let endpoint = if endpoint.contains("://") {
-            endpoint.to_string()
-        } else {
-            format!("https://{endpoint}")
-        };
-        (endpoint, remote.map(String::from))
-    };
-    let remote = remote.as_deref();
-
-    // Validate --ssh-key requires a remote gateway context.
-    if ssh_key.is_some() && remote.is_none() {
-        return Err(miette::miette!(
-            "--ssh-key requires --remote or an ssh:// endpoint"
-        ));
-    }
-
-    // Derive a gateway name from the hostname when none is provided.
-    let derived_name;
-    let name = if let Some(n) = name {
-        n
-    } else {
-        // Parse out just the host portion of the URL.
-        derived_name = url::Url::parse(&endpoint)
-            .ok()
-            .and_then(|u| u.host_str().map(String::from))
-            .unwrap_or_else(|| endpoint.clone());
-        &derived_name
-    };
-
-    // Fail if a gateway with this name already exists.
-    if get_gateway_metadata(name).is_some() {
-        return Err(miette::miette!(
-            "Gateway '{}' already exists.\n\
-             Remove it first with: openshell gateway destroy --name {}\n\
-             Or choose a different name with: --name <name>",
-            name,
-            name,
-        ));
-    }
-
-    if remote.is_some() || local {
-        // mTLS gateway (remote or local).
-        let remote_opts = remote.map(|dest| {
-            let mut opts = RemoteOptions::new(dest);
-            if let Some(key) = ssh_key {
-                opts = opts.with_ssh_key(key);
-            }
-            opts
-        });
-
-        // Extract certs BEFORE storing metadata — if this fails the gateway
-        // is not registered.  Pass the endpoint port so the container can be
-        // identified by its host port binding when multiple gateways run on
-        // the same Docker host.
-        let endpoint_port = url::Url::parse(&endpoint).ok().and_then(|u| u.port());
-        eprintln!("• Extracting TLS certificates from gateway container...");
-        openshell_bootstrap::extract_and_store_pki(name, remote_opts.as_ref(), endpoint_port)
-            .await?;
-
-        let (remote_host, resolved_host) = if let Some(dest) = remote {
-            let ssh_host = extract_host_from_ssh_destination(dest);
-            let resolved = resolve_ssh_hostname(&ssh_host);
-            (Some(dest.to_string()), Some(resolved))
-        } else {
-            (None, None)
-        };
-
-        let metadata = GatewayMetadata {
-            name: name.to_string(),
-            gateway_endpoint: endpoint.clone(),
-            is_remote: !local,
-            gateway_port: 0,
-            remote_host,
-            resolved_host,
-            auth_mode: Some("mtls".to_string()),
-            edge_team_domain: None,
-            edge_auth_url: None,
-        };
-
-        store_gateway_metadata(name, &metadata)?;
-        save_active_gateway(name)?;
-
-        eprintln!(
-            "{} Gateway '{}' added and set as active",
-            "✓".green().bold(),
-            name,
-        );
-        eprintln!("  {} {}", "Endpoint:".dimmed(), endpoint);
-        eprintln!(
-            "  {} {}",
-            "Type:".dimmed(),
-            if local { "local" } else { "remote" },
-        );
-        eprintln!("{} TLS certificates extracted", "✓".green().bold());
-    } else {
-        // Cloud (edge-authenticated) gateway.
-        let metadata = GatewayMetadata {
-            name: name.to_string(),
-            gateway_endpoint: endpoint.clone(),
-            is_remote: true,
-            gateway_port: 0,
-            remote_host: None,
-            resolved_host: None,
-            auth_mode: Some("cloudflare_jwt".to_string()),
-            edge_team_domain: None,
-            edge_auth_url: None,
-        };
-
-        store_gateway_metadata(name, &metadata)?;
-        save_active_gateway(name)?;
-
-        eprintln!(
-            "{} Gateway '{}' added and set as active",
-            "✓".green().bold(),
-            name,
-        );
-        eprintln!("  {} {}", "Endpoint:".dimmed(), endpoint);
-        eprintln!("  {} cloud", "Type:".dimmed());
-        eprintln!();
-
-        match crate::auth::browser_auth_flow(&endpoint).await {
-            Ok(token) => {
-                openshell_bootstrap::edge_token::store_edge_token(name, &token)?;
-                eprintln!("{} Authenticated successfully", "✓".green().bold());
-            }
-            Err(e) => {
-                eprintln!("{} Authentication skipped: {e}", "!".yellow());
-                eprintln!(
-                    "  Authenticate later with: {}",
-                    "openshell gateway login".dimmed(),
-                );
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Re-authenticate with an edge-authenticated gateway.
-///
-/// Opens a browser for edge proxy login and stores the updated token.
-pub async fn gateway_login(name: &str) -> Result<()> {
-    let metadata = openshell_bootstrap::load_gateway_metadata(name).map_err(|_| {
-        miette::miette!(
-            "Unknown gateway '{name}'.\n\
-             List available gateways: openshell gateway select"
-        )
-    })?;
-
-    if metadata.auth_mode.as_deref() != Some("cloudflare_jwt") {
-        return Err(miette::miette!(
-            "Gateway '{name}' does not use edge authentication.\n\
-             Only edge-authenticated gateways support browser login."
-        ));
-    }
-
-    let token = crate::auth::browser_auth_flow(&metadata.gateway_endpoint).await?;
-    openshell_bootstrap::edge_token::store_edge_token(name, &token)?;
-
-    eprintln!("{} Authenticated to gateway '{name}'", "✓".green().bold(),);
-
-    Ok(())
-}
-
-/// List all provisioned gateways.
-pub fn gateway_list(gateway_flag: &Option<String>) -> Result<()> {
-    let gateways = list_gateways()?;
-    let active = gateway_flag.clone().or_else(load_active_gateway);
-
-    if gateways.is_empty() {
-        println!("No gateways found.");
-        println!();
-        println!(
-            "Deploy a gateway with: {}",
-            "openshell gateway start".dimmed()
-        );
-        return Ok(());
-    }
-
-    // Calculate column widths
-    let name_width = gateways
-        .iter()
-        .map(|g| g.name.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-    let endpoint_width = gateways
-        .iter()
-        .map(|g| g.gateway_endpoint.len())
-        .max()
-        .unwrap_or(8)
-        .max(8);
-    let type_width = gateways
-        .iter()
-        .map(|g| gateway_type_label(g).len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-
-    // Print header
-    println!(
-        "  {:<name_width$}  {:<endpoint_width$}  {:<type_width$}  {}",
-        "NAME".bold(),
-        "ENDPOINT".bold(),
-        "TYPE".bold(),
-        "AUTH".bold(),
-    );
-
-    // Print rows
-    for gateway in &gateways {
-        let is_active = active.as_deref() == Some(&gateway.name);
-        let marker = if is_active { "*" } else { " " };
-        let gw_type = gateway_type_label(gateway);
-        let gw_auth = gateway_auth_label(gateway);
-        let line = format!(
-            "{marker} {:<name_width$}  {:<endpoint_width$}  {:<type_width$}  {gw_auth}",
-            gateway.name, gateway.gateway_endpoint, gw_type,
-        );
-        if is_active {
-            println!("{}", line.green());
-        } else {
-            println!("{line}");
-        }
-    }
-
-    Ok(())
-}
-
-async fn http_health_check(server: &str, tls: &TlsOptions) -> Result<Option<StatusCode>> {
-    let base = server.trim_end_matches('/');
-    let uri: hyper::Uri = format!("{base}/healthz").parse().into_diagnostic()?;
-
-    let scheme = uri.scheme_str().unwrap_or("https");
-    let https = if scheme.eq_ignore_ascii_case("http") || tls.is_bearer_auth() {
-        HttpsConnectorBuilder::new()
-            .with_native_roots()
-            .into_diagnostic()?
-            .https_or_http()
-            .enable_http1()
-            .build()
-    } else {
-        let materials = require_tls_materials(server, tls)?;
-        let tls_config = build_rustls_config(&materials)?;
-        HttpsConnectorBuilder::new()
-            .with_tls_config(tls_config)
-            .https_only()
-            .enable_http1()
-            .build()
-    };
-    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(https);
-    let mut req_builder = Request::builder().method("GET").uri(uri);
-    // Inject edge authentication headers when an edge token is configured.
-    if let Some(ref token) = tls.edge_token {
-        req_builder = req_builder
-            .header("Cf-Access-Jwt-Assertion", token.as_str())
-            .header("Cookie", format!("CF_Authorization={token}"));
-    }
-    let req = req_builder
-        .body(Full::new(Bytes::new()))
-        .into_diagnostic()?;
-    let resp = client.request(req).await.into_diagnostic()?;
-    Ok(Some(resp.status()))
-}
-
-/// Deploy a gateway with the rich progress panel (interactive) or simple
-/// logging (non-interactive). Returns the [`GatewayHandle`] on success.
-///
-/// This is the shared deploy UX used by both `gateway start` and
-/// the auto-bootstrap path in `sandbox create`.
-pub(crate) async fn deploy_gateway_with_panel(
-    options: DeployOptions,
-    name: &str,
-    location: &str,
-) -> Result<openshell_bootstrap::GatewayHandle> {
-    let interactive = std::io::stderr().is_terminal();
-
-    if interactive {
-        let panel = std::sync::Arc::new(std::sync::Mutex::new(GatewayDeployLogPanel::new(
-            name, location,
-        )));
-        let panel_clone = std::sync::Arc::clone(&panel);
-        let result = openshell_bootstrap::deploy_gateway_with_logs(options, move |line| {
-            if let Ok(mut p) = panel_clone.lock() {
-                p.push_log(line);
-            }
-        })
-        .await;
-
-        let mut panel = std::sync::Arc::try_unwrap(panel)
-            .ok()
-            .expect("panel arc should have single owner after deploy")
-            .into_inner()
-            .expect("panel mutex should not be poisoned");
-        match result {
-            Ok(handle) => {
-                panel.finish_success();
-                Ok(handle)
-            }
-            Err(err) => {
-                panel.finish_failure();
-                eprintln!(
-                    "{} {} {name}",
-                    "x".red().bold(),
-                    "Gateway failed:".red().bold(),
-                );
-                // Fetch container logs for pattern-based diagnosis
-                let container_logs = openshell_bootstrap::fetch_gateway_logs(name, 80).await;
-                let logs_opt = if container_logs.is_empty() {
-                    None
-                } else {
-                    Some(container_logs.as_str())
-                };
-                // Try to diagnose the failure and provide guidance
-                let err_str = format!("{err:?}");
-                let diagnosis =
-                    openshell_bootstrap::errors::diagnose_failure(name, &err_str, logs_opt)
-                        .unwrap_or_else(|| {
-                            openshell_bootstrap::errors::generic_failure_diagnosis(name)
-                        });
-                print_failure_diagnosis(&diagnosis);
-                Err(err)
-            }
-        }
-    } else {
-        eprintln!("Deploying {location} gateway {name}...");
-        let result = openshell_bootstrap::deploy_gateway_with_logs(options, |line| {
-            if let Some(status) = line.strip_prefix("[status] ") {
-                eprintln!("  {status}");
-            } else if line.strip_prefix("[progress] ").is_some() {
-                // Sub-step progress: skip in non-interactive mode
-            } else {
-                eprintln!("  {line}");
-            }
-        })
-        .await;
-        match result {
-            Ok(handle) => {
-                eprintln!("Gateway {name} ready.");
-                Ok(handle)
-            }
-            Err(err) => {
-                eprintln!(
-                    "{} {} {name}",
-                    "x".red().bold(),
-                    "Gateway failed:".red().bold(),
-                );
-                // Fetch container logs for pattern-based diagnosis
-                let container_logs = openshell_bootstrap::fetch_gateway_logs(name, 80).await;
-                let logs_opt = if container_logs.is_empty() {
-                    None
-                } else {
-                    Some(container_logs.as_str())
-                };
-                let err_str = format!("{err:?}");
-                let diagnosis =
-                    openshell_bootstrap::errors::diagnose_failure(name, &err_str, logs_opt)
-                        .unwrap_or_else(|| {
-                            openshell_bootstrap::errors::generic_failure_diagnosis(name)
-                        });
-                print_failure_diagnosis(&diagnosis);
-                Err(err)
-            }
-        }
-    }
-}
-
-/// Print post-deploy summary showing the gateway name and endpoint.
-pub(crate) fn print_deploy_summary(name: &str, handle: &openshell_bootstrap::GatewayHandle) {
-    eprintln!();
-    eprintln!("{} Gateway ready", "✓".green().bold());
-    eprintln!();
-    eprintln!("  {} {name}", "Name:".bold());
-    eprintln!("  {} {}", "Endpoint:".bold(), handle.gateway_endpoint());
-    eprintln!();
-}
-
-/// Print a user-friendly failure diagnosis with recovery steps.
-fn print_failure_diagnosis(diagnosis: &openshell_bootstrap::errors::GatewayFailureDiagnosis) {
-    eprintln!();
-    eprintln!("{}", diagnosis.summary.yellow().bold());
-    eprintln!();
-    eprintln!("  {}", diagnosis.explanation);
-    eprintln!();
-
-    if !diagnosis.recovery_steps.is_empty() {
-        eprintln!("  {}:", "To fix".bold());
-        for (i, step) in diagnosis.recovery_steps.iter().enumerate() {
-            eprintln!();
-            eprintln!("  {}. {}", i + 1, step.description);
-            if let Some(cmd) = &step.command {
-                eprintln!();
-                eprintln!("     {}", cmd.cyan());
-            }
-        }
-        eprintln!();
-    }
-}
-
-/// Provision or start a gateway (local or remote).
-pub async fn gateway_admin_deploy(
-    name: &str,
-    remote: Option<&str>,
-    ssh_key: Option<&str>,
-    port: u16,
-    gateway_host: Option<&str>,
-    recreate: bool,
-    disable_tls: bool,
-    disable_gateway_auth: bool,
-    registry_username: Option<&str>,
-    registry_token: Option<&str>,
-    gpu: bool,
-) -> Result<()> {
-    let location = if remote.is_some() { "remote" } else { "local" };
-
-    // Build remote options once so we can reuse them for the existence check
-    // and the deploy options.
-    let remote_opts = remote.map(|dest| {
-        let mut opts = RemoteOptions::new(dest);
-        if let Some(key) = ssh_key {
-            opts = opts.with_ssh_key(key);
-        }
-        opts
-    });
-
-    // Check whether a gateway already exists. If so, prompt the user (unless
-    // --recreate was passed or we're in non-interactive mode).
-    let mut should_recreate = recreate;
-    if let Some(existing) =
-        openshell_bootstrap::check_existing_deployment(name, remote_opts.as_ref()).await?
-    {
-        if !should_recreate {
-            let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-            if interactive {
-                let status = if existing.container_running {
-                    "running"
-                } else if existing.container_exists {
-                    "stopped"
-                } else {
-                    "volume only"
-                };
-                eprintln!();
-                eprintln!(
-                    "{} Gateway '{name}' already exists ({status}).",
-                    "!".yellow().bold()
-                );
-                if let Some(image) = &existing.container_image {
-                    eprintln!("  {} {}", "Image:".dimmed(), image);
-                }
-                eprintln!();
-                eprint!("Destroy and recreate? [y/N] ");
-                std::io::stderr().flush().ok();
-                let mut input = String::new();
-                std::io::stdin()
-                    .read_line(&mut input)
-                    .into_diagnostic()
-                    .wrap_err("failed to read user input")?;
-                let choice = input.trim().to_lowercase();
-                should_recreate = choice == "y" || choice == "yes";
-                if !should_recreate {
-                    eprintln!("Keeping existing gateway.");
-                    return Ok(());
-                }
-            } else {
-                // Non-interactive mode: reuse existing gateway silently.
-                eprintln!("Gateway '{name}' already exists, reusing.");
-                return Ok(());
-            }
-        }
-    }
-
-    let mut options = DeployOptions::new(name)
-        .with_port(port)
-        .with_disable_tls(disable_tls)
-        .with_disable_gateway_auth(disable_gateway_auth)
-        .with_gpu(gpu)
-        .with_recreate(should_recreate);
-    if let Some(opts) = remote_opts {
-        options = options.with_remote(opts);
-    }
-    if let Some(host) = gateway_host {
-        options = options.with_gateway_host(host);
-    }
-    if let Some(username) = registry_username {
-        options = options.with_registry_username(username);
-    }
-    if let Some(token) = registry_token {
-        options = options.with_registry_token(token);
-    }
-
-    let handle = deploy_gateway_with_panel(options, name, location).await?;
-
-    print_deploy_summary(name, &handle);
-
-    // Auto-activate: set this gateway as the active gateway.
-    save_active_gateway(name)?;
-    eprintln!("{} Active gateway set to '{name}'", "✓".green().bold());
-
-    Ok(())
-}
-
-/// Resolve the remote SSH destination for a gateway.
-///
-/// If `remote_override` is provided, use it. Otherwise, look up the remote
-/// host from stored gateway metadata.
-enum GatewayControlTarget {
-    Local,
-    Remote(String),
-    ExternalRegistration,
-}
-
-fn resolve_gateway_control_target(
-    name: &str,
-    remote_override: Option<&str>,
-) -> GatewayControlTarget {
-    resolve_gateway_control_target_from(get_gateway_metadata(name), remote_override)
-}
-
-fn resolve_gateway_control_target_from(
-    metadata: Option<GatewayMetadata>,
-    remote_override: Option<&str>,
-) -> GatewayControlTarget {
-    if let Some(r) = remote_override {
-        return GatewayControlTarget::Remote(r.to_string());
-    }
-
-    match metadata {
-        Some(metadata) if metadata.is_remote => metadata.remote_host.map_or(
-            GatewayControlTarget::ExternalRegistration,
-            GatewayControlTarget::Remote,
-        ),
-        _ => GatewayControlTarget::Local,
-    }
-}
-
-fn gateway_control_target_options(
-    name: &str,
-    remote_override: Option<&str>,
-    ssh_key: Option<&str>,
-) -> Result<Option<RemoteOptions>> {
-    match resolve_gateway_control_target(name, remote_override) {
-        GatewayControlTarget::Local => Ok(None),
-        GatewayControlTarget::Remote(dest) => {
-            let mut opts = RemoteOptions::new(&dest);
-            if let Some(key) = ssh_key {
-                opts = opts.with_ssh_key(key);
-            }
-            Ok(Some(opts))
-        }
-        GatewayControlTarget::ExternalRegistration => Err(miette::miette!(
-            "Gateway '{name}' is an external registration, not a managed Docker gateway.\n\
-             `openshell gateway stop` is only supported for local or SSH-managed gateways."
-        )),
-    }
-}
-
-fn remove_gateway_registration(name: &str) {
-    if let Err(err) = openshell_bootstrap::edge_token::remove_edge_token(name) {
-        tracing::debug!("failed to remove edge token: {err}");
-    }
-    if let Err(err) = remove_gateway_metadata(name) {
-        tracing::debug!("failed to remove gateway metadata: {err}");
-    }
-    if load_active_gateway().as_deref() == Some(name)
-        && let Err(err) = clear_active_gateway()
-    {
-        tracing::debug!("failed to clear active gateway: {err}");
-    }
-}
-
-fn cleanup_gateway_metadata(name: &str) {
-    if let Err(err) = openshell_bootstrap::edge_token::remove_edge_token(name) {
-        tracing::debug!("failed to remove edge token: {err}");
-    }
-    if let Err(err) = remove_gateway_metadata(name) {
-        tracing::debug!("failed to remove gateway metadata: {err}");
-    }
-    if load_active_gateway().as_deref() == Some(name)
-        && let Err(err) = clear_active_gateway()
-    {
-        tracing::debug!("failed to clear active gateway: {err}");
-    }
-}
-
-/// Stop a gateway.
-pub async fn gateway_admin_stop(
-    name: &str,
-    remote: Option<&str>,
-    ssh_key: Option<&str>,
-) -> Result<()> {
-    let remote_opts = gateway_control_target_options(name, remote, ssh_key)?;
-
-    eprintln!("• Stopping gateway {name}...");
-    let handle = openshell_bootstrap::gateway_handle(name, remote_opts.as_ref()).await?;
-    handle.stop().await?;
-    eprintln!("{} Gateway {name} stopped.", "✓".green().bold());
-    Ok(())
-}
-
-/// Destroy a gateway and its state.
-pub async fn gateway_admin_destroy(
-    name: &str,
-    remote: Option<&str>,
-    ssh_key: Option<&str>,
-) -> Result<()> {
-    match resolve_gateway_control_target(name, remote) {
-        GatewayControlTarget::ExternalRegistration => {
-            eprintln!("• Removing gateway registration {name}...");
-            remove_gateway_registration(name);
-            eprintln!(
-                "{} Gateway registration {name} removed.",
-                "✓".green().bold()
-            );
-            Ok(())
-        }
-        GatewayControlTarget::Local | GatewayControlTarget::Remote(_) => {
-            let remote_opts = gateway_control_target_options(name, remote, ssh_key)?;
-
-            eprintln!("• Destroying gateway {name}...");
-            let handle = openshell_bootstrap::gateway_handle(name, remote_opts.as_ref()).await?;
-            handle.destroy().await?;
-
-            cleanup_gateway_metadata(name);
-
-            eprintln!("{} Gateway {name} destroyed.", "✓".green().bold());
-            Ok(())
-        }
-    }
-}
-
-/// Show gateway deployment details.
-pub fn gateway_admin_info(name: &str) -> Result<()> {
-    let metadata = get_gateway_metadata(name).ok_or_else(|| {
-        miette::miette!(
-            "No gateway metadata found for '{name}'.\n\
-              Deploy a gateway first with: openshell gateway start --name {name}"
-        )
-    })?;
-
-    println!("{}", "Gateway Info".cyan().bold());
-    println!();
-    println!("  {} {}", "Gateway:".dimmed(), metadata.name);
-    println!(
-        "  {} {}",
-        "Gateway endpoint:".dimmed(),
-        metadata.gateway_endpoint
-    );
-
-    if metadata.is_remote {
-        if let Some(ref host) = metadata.remote_host {
-            println!("  {} {host}", "Remote host:".dimmed());
-        } else {
-            println!("  {} External registration", "Type:".dimmed());
-        }
-        if let Some(ref resolved) = metadata.resolved_host {
-            println!("  {} {resolved}", "Resolved host:".dimmed());
-        }
-    }
-
-    Ok(())
-}
-
-/// Fetch logs from the gateway Docker container.
-///
-/// Connects to the Docker daemon (local or remote via SSH) and retrieves
-/// logs from the `openshell-cluster-{name}` container.
-pub async fn doctor_logs(
-    name: &str,
-    lines: Option<usize>,
-    tail: bool,
-    remote: Option<&str>,
-    ssh_key: Option<&str>,
-) -> Result<()> {
-    // Build remote options: explicit --remote flag, or auto-resolve from metadata
-    let remote_opts = if let Some(dest) = remote {
-        let mut opts = RemoteOptions::new(dest);
-        if let Some(key) = ssh_key {
-            opts = opts.with_ssh_key(key);
-        }
-        Some(opts)
-    } else if let Some(metadata) = get_gateway_metadata(name)
-        && metadata.is_remote
-        && let Some(ref host) = metadata.remote_host
-    {
-        let mut opts = RemoteOptions::new(host.clone());
-        if let Some(key) = ssh_key {
-            opts = opts.with_ssh_key(key);
-        }
-        Some(opts)
-    } else {
-        None
-    };
-
-    let stdout = std::io::stdout().lock();
-    openshell_bootstrap::gateway_container_logs(remote_opts.as_ref(), name, lines, tail, stdout)
+/// Show the identity validated by the selected gateway.
+pub async fn whoami(server: &str, tls: &TlsOptions, output: &str) -> Result<()> {
+    let mut client = grpc_client(server, tls).await?;
+    let identity = client
+        .get_current_user(GetCurrentUserRequest {})
         .await
+        .map_err(|err| match err.code() {
+            Code::Unimplemented => miette!("whoami is not supported by this gateway version"),
+            Code::Unauthenticated => miette!("whoami requires authentication: {err}"),
+            _ => miette!("get_current_user failed: {err}"),
+        })?
+        .into_inner();
+
+    let view = CurrentUserView {
+        subject: identity.subject,
+        display_name: (!identity.display_name.is_empty()).then_some(identity.display_name),
+        roles: identity.roles,
+        scopes: identity.scopes,
+        identity_provider: identity.identity_provider,
+    };
+    print_current_user(&view, output)
 }
 
-/// Run a command inside the gateway Docker container.
-///
-/// Spawns `docker exec` (or `ssh <host> docker exec` for remote gateways)
-/// as a child process with the user's terminal attached, so interactive
-/// tools like `k9s` and `kubectl` work natively.
-pub fn doctor_exec(
-    name: &str,
-    remote: Option<&str>,
-    ssh_key: Option<&str>,
-    command: &[String],
-) -> Result<()> {
-    let container = container_name(name);
-    let is_tty = std::io::stdin().is_terminal();
-
-    // Wrap the user command with KUBECONFIG set
-    let inner_cmd = if command.is_empty() {
-        "KUBECONFIG=/etc/rancher/k3s/k3s.yaml sh".to_string()
-    } else {
-        let escaped: Vec<String> = command.iter().map(|a| shell_escape(a)).collect();
-        format!("KUBECONFIG=/etc/rancher/k3s/k3s.yaml {}", escaped.join(" "))
-    };
-
-    // Resolve remote destination: explicit --remote flag, or auto-resolve from metadata
-    let remote_host = if let Some(dest) = remote {
-        Some(dest.to_string())
-    } else if let Some(metadata) = get_gateway_metadata(name)
-        && metadata.is_remote
-    {
-        metadata.remote_host.clone()
-    } else {
-        None
-    };
-
-    let mut cmd = if let Some(ref host) = remote_host {
-        // Remote: ssh <host> docker exec [-it] <container> sh -lc '<inner_cmd>'
-        let mut c = Command::new("ssh");
-        if let Some(key) = ssh_key {
-            c.args(["-i", key]);
-        }
-        // -t forces TTY allocation over SSH when we have a local TTY
-        if is_tty {
-            c.arg("-t");
-        }
-        c.arg(host);
-        c.arg("docker");
-        c.arg("exec");
-        if is_tty {
-            c.args(["-it"]);
-        } else {
-            c.arg("-i");
-        }
-        c.args([&container, "sh", "-lc", &inner_cmd]);
-        c
-    } else {
-        // Local: docker exec [-it] <container> sh -lc '<inner_cmd>'
-        let mut c = Command::new("docker");
-        c.arg("exec");
-        if is_tty {
-            c.args(["-it"]);
-        } else {
-            c.arg("-i");
-        }
-        c.args([&container, "sh", "-lc", &inner_cmd]);
-        c
-    };
-
-    let status = cmd
-        .status()
-        .into_diagnostic()
-        .wrap_err("failed to execute docker exec")?;
-
-    if !status.success() {
-        let code = status.code().unwrap_or(1);
-        std::process::exit(code);
+fn print_current_user(view: &CurrentUserView, output: &str) -> Result<()> {
+    if crate::output::print_output_single(output, view, current_user_to_json)? {
+        return Ok(());
     }
 
+    println!("{}", "Current User".cyan().bold());
+    println!();
+    println!("  {} {}", "Subject:".dimmed(), view.subject);
+    if let Some(display_name) = &view.display_name {
+        println!("  {} {}", "Name:".dimmed(), display_name);
+    }
+    println!("  {} {}", "Provider:".dimmed(), view.identity_provider);
+    println!("  {} {}", "Roles:".dimmed(), view.roles.join(", "));
+    println!("  {} {}", "Scopes:".dimmed(), view.scopes.join(", "));
     Ok(())
 }
 
-/// Print the LLM diagnostic prompt to stdout.
-///
-/// Outputs a system prompt that a coding agent can use to autonomously
-/// diagnose gateway issues using `openshell doctor logs` and
-/// `openshell doctor exec`.
-pub fn doctor_llm() -> Result<()> {
-    use std::io::Write;
-    let stdout = std::io::stdout();
-    let mut handle = stdout.lock();
-    handle
-        .write_all(include_bytes!("doctor_llm_prompt.md"))
-        .into_diagnostic()
-        .wrap_err("failed to write LLM prompt to stdout")?;
-    Ok(())
+fn current_user_to_json(view: &CurrentUserView) -> serde_json::Value {
+    serde_json::json!({
+        "subject": &view.subject,
+        "display_name": &view.display_name,
+        "roles": &view.roles,
+        "scopes": &view.scopes,
+        "identity_provider": &view.identity_provider,
+    })
 }
 
 /// Validate system prerequisites for running a gateway.
 ///
 /// Checks Docker connectivity and reports the result. Returns exit code 0
 /// if all checks pass, 1 otherwise.
-pub async fn doctor_check() -> Result<()> {
+pub fn doctor_check() -> Result<()> {
     use std::io::Write;
     let mut stdout = std::io::stdout().lock();
 
@@ -1749,123 +240,198 @@ pub async fn doctor_check() -> Result<()> {
     write!(stdout, "  Docker ............. ").into_diagnostic()?;
     stdout.flush().into_diagnostic()?;
 
-    match openshell_bootstrap::check_docker_available().await {
-        Ok(preflight) => {
-            let version_str = preflight.version.as_deref().unwrap_or("unknown");
-            writeln!(stdout, "ok (version {version_str})").into_diagnostic()?;
+    let output = Command::new("docker")
+        .args(["info", "--format", "{{.ServerVersion}}"])
+        .output()
+        .into_diagnostic()
+        .wrap_err("failed to execute docker info")?;
 
-            // --- DOCKER_HOST ---
-            write!(stdout, "  DOCKER_HOST ........ ").into_diagnostic()?;
-            match std::env::var("DOCKER_HOST") {
-                Ok(val) => writeln!(stdout, "{val}").into_diagnostic()?,
-                Err(_) => writeln!(stdout, "(not set, using default socket)").into_diagnostic()?,
-            };
+    if output.status.success() {
+        let version = String::from_utf8_lossy(&output.stdout);
+        let version_str = version.trim();
+        writeln!(stdout, "ok (version {version_str})").into_diagnostic()?;
 
-            writeln!(stdout, "\nAll checks passed.").into_diagnostic()?;
-            Ok(())
+        // --- DOCKER_HOST ---
+        write!(stdout, "  DOCKER_HOST ........ ").into_diagnostic()?;
+        match std::env::var("DOCKER_HOST") {
+            Ok(val) => writeln!(stdout, "{val}").into_diagnostic()?,
+            Err(_) => writeln!(stdout, "(not set, using default socket)").into_diagnostic()?,
         }
-        Err(err) => {
-            writeln!(stdout, "FAILED").into_diagnostic()?;
-            writeln!(stdout).into_diagnostic()?;
-            Err(err)
-        }
+
+        writeln!(stdout, "\nAll checks passed.").into_diagnostic()?;
+        return Ok(());
     }
+
+    writeln!(stdout, "FAILED").into_diagnostic()?;
+    writeln!(stdout).into_diagnostic()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(miette::miette!("docker info failed: {}", stderr.trim()))
 }
 
-/// Shell-escape a single argument for safe inclusion in a `sh -c` string.
-fn shell_escape(s: &str) -> String {
-    if s.is_empty() {
-        return "''".to_string();
+fn sandbox_should_persist(keep: bool, forward: Option<&ForwardSpec>, expose: Option<u16>) -> bool {
+    keep || forward.is_some() || expose.is_some()
+}
+
+fn has_main_process_result(sandbox: &Sandbox) -> bool {
+    let Some(status) = sandbox.status.as_ref() else {
+        return false;
+    };
+    if status.exit_code.is_none() {
+        return false;
     }
-    // If the string is clean (alphanumeric, hyphens, underscores, dots, slashes, colons, equals),
-    // no quoting needed.
-    if s.chars()
-        .all(|c| c.is_ascii_alphanumeric() || "-_./,:=@".contains(c))
+
+    let phase = SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown);
+    phase != SandboxPhase::Error
+        || status.conditions.iter().any(|condition| {
+            condition.r#type == "Ready"
+                && condition.status.eq_ignore_ascii_case("false")
+                && condition.reason == "MainProcessFailed"
+        })
+}
+
+fn is_provisional_container_exit(sandbox: &Sandbox) -> bool {
+    let phase = SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown);
+    phase == SandboxPhase::Error
+        && sandbox.status.as_ref().is_some_and(|status| {
+            status.exit_code.is_none()
+                && status.conditions.iter().any(|condition| {
+                    condition.r#type == "Ready"
+                        && condition.status.eq_ignore_ascii_case("false")
+                        && condition.reason == "ContainerExited"
+                })
+        })
+}
+
+fn build_sandbox_resource_limits(
+    cpu: Option<&str>,
+    memory: Option<&str>,
+) -> Result<Option<prost_types::Struct>> {
+    use prost_types::{Struct, Value, value::Kind};
+
+    fn string_value(value: String) -> Value {
+        Value {
+            kind: Some(Kind::StringValue(value)),
+        }
+    }
+
+    let mut limits = std::collections::BTreeMap::new();
+    if let Some(cpu) = cpu {
+        limits.insert("cpu".to_string(), string_value(validate_cpu_quantity(cpu)?));
+    }
+    if let Some(memory) = memory {
+        limits.insert(
+            "memory".to_string(),
+            string_value(validate_memory_quantity(memory)?),
+        );
+    }
+
+    if limits.is_empty() {
+        return Ok(None);
+    }
+
+    let mut fields = std::collections::BTreeMap::new();
+    fields.insert(
+        "limits".to_string(),
+        Value {
+            kind: Some(Kind::StructValue(Struct { fields: limits })),
+        },
+    );
+    Ok(Some(Struct { fields }))
+}
+
+fn parse_driver_config_json(value: &str) -> Result<prost_types::Struct> {
+    let parsed: serde_json::Value = serde_json::from_str(value)
+        .into_diagnostic()
+        .wrap_err("--driver-config-json must be valid JSON")?;
+
+    let serde_json::Value::Object(fields) = parsed else {
+        return Err(miette!(
+            "--driver-config-json must be a JSON object keyed by driver name"
+        ));
+    };
+
+    openshell_core::proto_struct::json_object_to_struct(fields)
+        .into_diagnostic()
+        .wrap_err("--driver-config-json contains a value that cannot be represented")
+}
+
+fn validate_cpu_quantity(value: &str) -> Result<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(miette!("--cpu must not be empty"));
+    }
+
+    if let Some(millicores) = value.strip_suffix('m') {
+        if millicores.is_empty() || !millicores.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(miette!(
+                "invalid --cpu value '{value}': expected positive cores or millicores, for example 2, 0.5, or 500m"
+            ));
+        }
+        let millicores = millicores.parse::<u64>().into_diagnostic()?;
+        if millicores == 0 {
+            return Err(miette!("--cpu must be greater than zero"));
+        }
+        return Ok(value.to_string());
+    }
+
+    let cores = value.parse::<f64>().map_err(|_| {
+        miette!(
+            "invalid --cpu value '{value}': expected positive cores or millicores, for example 2, 0.5, or 500m"
+        )
+    })?;
+    if !cores.is_finite() || cores <= 0.0 {
+        return Err(miette!("--cpu must be greater than zero"));
+    }
+    Ok(value.to_string())
+}
+
+fn validate_memory_quantity(value: &str) -> Result<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(miette!("--memory must not be empty"));
+    }
+
+    let number_end = value
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(value.len());
+    let (number, suffix) = value.split_at(number_end);
+    if number.is_empty()
+        || !matches!(
+            suffix,
+            "" | "Ki" | "Mi" | "Gi" | "Ti" | "Pi" | "Ei" | "K" | "M" | "G" | "T" | "P" | "E"
+        )
     {
-        return s.to_string();
-    }
-    // Otherwise, single-quote it (escaping embedded single quotes)
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-/// Create a sandbox when no gateway is configured.
-///
-/// Bootstraps a new gateway first, then delegates to [`sandbox_create`].
-#[allow(clippy::too_many_arguments)]
-pub async fn sandbox_create_with_bootstrap(
-    name: Option<&str>,
-    from: Option<&str>,
-    upload: Option<&(String, Option<String>, bool)>,
-    keep: bool,
-    gpu: bool,
-    editor: Option<Editor>,
-    remote: Option<&str>,
-    ssh_key: Option<&str>,
-    providers: &[String],
-    policy: Option<&str>,
-    forward: Option<openshell_core::forward::ForwardSpec>,
-    command: &[String],
-    tty_override: Option<bool>,
-    bootstrap_override: Option<bool>,
-    auto_providers_override: Option<bool>,
-) -> Result<()> {
-    if !crate::bootstrap::confirm_bootstrap(bootstrap_override)? {
-        return Err(miette::miette!(
-            "No active gateway.\n\
-             Set one with: openshell gateway select <name>\n\
-             Or deploy a new gateway: openshell gateway start"
+        return Err(miette!(
+            "invalid --memory value '{value}': expected positive bytes or a quantity such as 512Mi, 4Gi, or 8G"
         ));
     }
-    let requested_gpu = gpu || from.is_some_and(source_requests_gpu);
-    let (tls, server, gateway_name) =
-        crate::bootstrap::run_bootstrap(remote, ssh_key, requested_gpu).await?;
-    // Disable bootstrap inside sandbox_create so that a transient connection
-    // failure right after deploy does not trigger a second bootstrap attempt.
-    sandbox_create(
-        &server,
-        name,
-        from,
-        &gateway_name,
-        upload,
-        keep,
-        gpu,
-        editor,
-        remote,
-        ssh_key,
-        providers,
-        policy,
-        forward,
-        command,
-        tty_override,
-        Some(false),
-        auto_providers_override,
-        &tls,
-    )
-    .await
-}
 
-fn sandbox_should_persist(
-    keep: bool,
-    forward: Option<&openshell_core::forward::ForwardSpec>,
-) -> bool {
-    keep || forward.is_some()
+    let amount = number.parse::<u128>().into_diagnostic()?;
+    if amount == 0 {
+        return Err(miette!("--memory must be greater than zero"));
+    }
+    Ok(value.to_string())
 }
 
 async fn finalize_sandbox_create_session(
     server: &str,
     sandbox_name: &str,
     persist: bool,
-    session_result: Result<()>,
+    session_result: Result<i32>,
+    workspace: &str,
     tls: &TlsOptions,
-) -> Result<()> {
+    gateway: &str,
+) -> Result<i32> {
     if persist {
         return session_result;
     }
 
     let names = [sandbox_name.to_string()];
-    if let Err(err) = sandbox_delete(server, &names, false, tls).await {
-        if session_result.is_ok() {
-            return Err(err);
+    if let Err(err) = sandbox_delete(server, &names, false, workspace, tls, gateway).await {
+        if let Ok(exit_code) = session_result.as_ref() {
+            return Err(miette::miette!(
+                "sandbox command exited with status {exit_code}, but ephemeral cleanup failed: {err}"
+            ));
         }
         eprintln!("Failed to delete sandbox {sandbox_name}: {err}");
     }
@@ -1873,33 +439,675 @@ async fn finalize_sandbox_create_session(
     session_result
 }
 
+/// Configuration for creating a sandbox via the CLI.
+///
+/// Infrastructure parameters (`server`, `gateway_name`, `tls`) remain positional
+/// on the function signature, following the `provider_refresh_config(server, input, tls)`
+/// precedent. This struct captures sandbox-specific options.
+#[derive(Debug)]
+pub struct SandboxCreateConfig<'a> {
+    pub name: Option<&'a str>,
+    pub template: Option<&'a str>,
+    pub parent: Option<&'a str>,
+    pub from: Option<&'a str>,
+    pub uploads: &'a [(String, Option<String>, bool)],
+    pub keep: bool,
+    pub gpu_requirements: Option<GpuResourceRequirements>,
+    pub cpu: Option<&'a str>,
+    pub memory: Option<&'a str>,
+    pub driver_config_json: Option<&'a str>,
+    pub editor: Option<Editor>,
+    pub providers: &'a [String],
+    pub policy: Option<&'a str>,
+    pub forward: Option<ForwardSpec>,
+    pub expose: Option<u16>,
+    pub expose_authorization_mode: ServiceAuthorizationMode,
+    pub command: &'a [String],
+    pub tty_override: Option<bool>,
+    pub auto_providers_override: Option<bool>,
+    pub labels: HashMap<String, String>,
+    pub annotations: HashMap<String, String>,
+    pub environment: HashMap<String, String>,
+    pub approval_mode: &'a str,
+    pub output: &'a str,
+    pub detach: bool,
+    pub suppress_credential_warnings: bool,
+    pub restart_policy: &'a str,
+    pub provision_timeout_secs: Option<u32>,
+    /// Seconds to retry a create that lost the gateway mutation lock. `Some(0)`
+    /// disables retries; `None` reads `OPENSHELL_CREATE_RETRY_TIMEOUT` or the
+    /// 60s default.
+    pub create_retry_timeout_secs: Option<u32>,
+}
+
+impl Default for SandboxCreateConfig<'_> {
+    fn default() -> Self {
+        Self {
+            name: None,
+            template: None,
+            parent: None,
+            from: None,
+            uploads: &[],
+            keep: false,
+            gpu_requirements: None,
+            cpu: None,
+            memory: None,
+            driver_config_json: None,
+            editor: None,
+            providers: &[],
+            policy: None,
+            forward: None,
+            expose: None,
+            expose_authorization_mode: ServiceAuthorizationMode::Strip,
+            command: &[],
+            tty_override: None,
+            auto_providers_override: None,
+            labels: HashMap::new(),
+            annotations: HashMap::new(),
+            environment: HashMap::new(),
+            approval_mode: "manual",
+            output: "table",
+            detach: false,
+            suppress_credential_warnings: false,
+            restart_policy: "never",
+            provision_timeout_secs: None,
+            create_retry_timeout_secs: None,
+        }
+    }
+}
+
+/// Upper bound on `OPENSHELL_CREATE_RETRY_TIMEOUT`, so an oversized value
+/// cannot build a budget that overflows the retry deadline.
+const MAX_CREATE_RETRY_TIMEOUT_SECS: u64 = 86_400;
+
+/// Resolve the create-retry budget from the flag value and the environment.
+///
+/// The flag wins; `OPENSHELL_CREATE_RETRY_TIMEOUT` follows the
+/// `OPENSHELL_PROVISION_TIMEOUT` precedent; the default keeps retries on for
+/// 60 seconds. A zero budget disables retries, which `--no-create-retry`
+/// selects. Both sources are clamped to 24 hours, so neither can build a
+/// budget that runs without bound.
+fn resolve_create_retry_timeout(flag_secs: Option<u32>) -> Duration {
+    if let Some(secs) = flag_secs {
+        return Duration::from_secs(u64::from(secs).min(MAX_CREATE_RETRY_TIMEOUT_SECS));
+    }
+    let secs = std::env::var("OPENSHELL_CREATE_RETRY_TIMEOUT")
+        .ok()
+        .map_or(60, |value| {
+            // An all-digits value that overflows `u64` is still a budget, not
+            // garbage: clamp it to the ceiling instead of falling back to the
+            // default.
+            value.parse::<u64>().unwrap_or_else(|_| {
+                if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    u64::MAX
+                } else {
+                    60
+                }
+            })
+        });
+    Duration::from_secs(secs.min(MAX_CREATE_RETRY_TIMEOUT_SECS))
+}
+
+/// Deadline `budget` from now, saturating rather than panicking when the
+/// budget is larger than an [`Instant`] can represent.
+fn deadline_after(budget: Duration) -> Instant {
+    let now = Instant::now();
+    let mut budget = budget;
+    loop {
+        if let Some(deadline) = now.checked_add(budget) {
+            return deadline;
+        }
+        budget /= 2;
+    }
+}
+
+/// Seed for create-retry jitter, drawn once per create call.
+///
+/// `RandomState::new()` mixes a per-process and per-thread counter, so separate
+/// CLI invocations retrying the same sandbox name pick different jitter.
+/// Deriving it from the sandbox name instead would make every contender
+/// re-collide in lockstep.
+fn create_retry_seed() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+}
+
+/// Decoded `RetryInfo` delay from a gateway status, when present.
+fn gateway_retry_delay(status: &Status) -> Option<Duration> {
+    decode_details(status)?.retry_info()?.retry_delay
+}
+
+/// One-decimal seconds for retry progress lines, e.g. `1.2s`.
+fn format_retry_delay(delay: Duration) -> String {
+    format!("{:.1}s", delay.as_secs_f64())
+}
+
+/// Whole seconds left in the retry budget, e.g. `47s`.
+fn format_retry_budget(remaining: Duration) -> String {
+    format!("{}s", remaining.as_secs())
+}
+
+/// Decision for the next create attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CreateAttemptPlan {
+    /// Sleep, then send the create again.
+    Sleep(Duration),
+    /// Stop and surface the failure.
+    Stop,
+}
+
+/// Wall-clock budget and jitter seed shared by one create retry loop.
+#[derive(Debug, Clone, Copy)]
+struct CreateRetry {
+    deadline: Instant,
+    seed: u64,
+}
+
+impl CreateRetry {
+    fn new(budget: Duration, seed: u64) -> Self {
+        Self {
+            deadline: deadline_after(budget),
+            seed,
+        }
+    }
+
+    /// Time left for retries and the `AlreadyExists` cleanup wait.
+    fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// Plan the next attempt after a failed create.
+    ///
+    /// Only `MUTATION_LOCK_TIMEOUT` retries: every other failure may have run
+    /// after the gateway persisted the create, so repeating it can duplicate a
+    /// sandbox. `attempts_made` counts the create sends so far, so the shared
+    /// decision layer can stop at its attempt cap; `waited` is how long the
+    /// failed send took.
+    fn plan_create(
+        &self,
+        status: &Status,
+        attempts_made: u32,
+        waited: Duration,
+    ) -> CreateAttemptPlan {
+        if !is_mutation_lock_timeout(status) {
+            return CreateAttemptPlan::Stop;
+        }
+        match plan_retry(
+            gateway_retry_delay(status),
+            attempts_made,
+            waited,
+            self.seed,
+            self.remaining(),
+        ) {
+            RetryPlan::Sleep(delay) => CreateAttemptPlan::Sleep(delay),
+            RetryPlan::Stop => CreateAttemptPlan::Stop,
+        }
+    }
+}
+
+/// Hint shown when a live sandbox keeps the requested name.
+const SANDBOX_NAME_TAKEN_HINT: &str = "\n\nhint: delete it first with: openshell sandbox delete <name>\n      or use a different name";
+
+/// Report for a create that failed with `AlreadyExists` without retrying.
+fn already_exists_report(status: &Status) -> miette::Report {
+    miette::miette!("{}{SANDBOX_NAME_TAKEN_HINT}", status.message())
+}
+
+/// Annotation for a create failure that ended the retry loop.
+///
+/// Names the attempt count and, when the surfaced failure is not itself a lock
+/// timeout, the original lock timeout.
+fn create_retry_annotation(attempts: u32, lock_timeout: Option<&str>) -> String {
+    retry_stopped_suffix(attempts, lock_timeout)
+}
+
+/// Report for a lock timeout that ended the retry loop.
+fn create_timeout_report(status: &Status, attempts: u32) -> miette::Report {
+    miette::miette!(
+        "{}{}",
+        status.message(),
+        create_retry_annotation(attempts, None)
+    )
+}
+
+/// Report for a named create that ended retrying on `AlreadyExists`.
+///
+/// A terminal stop on the first attempt with no prior lock timeout keeps its
+/// plain shape; every other stop names the attempt count so a cleanup-wait
+/// timeout is never misread as a bare name conflict. `budget_exhausted` forces
+/// the annotation even on the first attempt, because an exhausted cleanup wait
+/// is never a terminal "name taken" answer. `detail` appends the observation
+/// that ended the wait, such as an unreadable holder status. The delete-first
+/// hint appears only when a live holder keeps the name.
+fn create_conflict_report(
+    status: &Status,
+    attempts: u32,
+    lock_timeout: Option<&str>,
+    holder_is_live: bool,
+    budget_exhausted: bool,
+    detail: Option<&str>,
+) -> miette::Report {
+    let mut message = status.message().to_string();
+    if let Some(detail) = detail {
+        message.push_str("; ");
+        message.push_str(detail);
+    }
+    if budget_exhausted || attempts > 1 || lock_timeout.is_some() {
+        message.push_str(&create_retry_annotation(attempts, lock_timeout));
+    }
+    if holder_is_live {
+        message.push_str(SANDBOX_NAME_TAKEN_HINT);
+    }
+    miette::miette!("{message}")
+}
+
+/// Send one create attempt without retrying.
+async fn create_sandbox_once(
+    client: &mut GrpcClient,
+    request: CreateSandboxRequest,
+) -> Result<SandboxResponse> {
+    match client.create_sandbox(request).await {
+        Ok(response) => Ok(response.into_inner()),
+        Err(status) if status.code() == Code::AlreadyExists => Err(already_exists_report(&status)),
+        Err(status) => Err(miette::miette!(status.to_string())),
+    }
+}
+
+/// Send the create, retrying only while the gateway mutation lock is busy.
+///
+/// `workspace` scopes the `AlreadyExists` phase poll the way the create request
+/// was scoped: a poll without it would disambiguate the name against the wrong
+/// workspace. Progress lines go to stderr so structured output on stdout stays
+/// parseable.
+async fn create_sandbox_with_retry(
+    client: &mut GrpcClient,
+    request: CreateSandboxRequest,
+    workspace: &str,
+    retry: CreateRetry,
+) -> Result<SandboxResponse> {
+    let name = request.name.clone();
+    let mut create_attempts: u32 = 0;
+    let mut not_found_retries: u32 = 0;
+    // Dual use: the last lock-timeout message annotates the surfaced failure,
+    // and its presence is how the AlreadyExists wait derives
+    // `HolderProvenance` (a record this command may have left). It is set only
+    // when a retry was actually planned, so a Stop on the first lock timeout
+    // keeps the plain error shape.
+    let mut lock_timeout: Option<String> = None;
+    // Identity of the holder observed during the current AlreadyExists
+    // conflict. Reset when a NotFound observation drives a create retry:
+    // that holder is gone, and the next conflict's holder is expected to have
+    // a fresh id (an own re-attempt persists a new record), so the
+    // same-name-replacement guard must not compare against the stale one.
+    let mut holder_id: Option<String> = None;
+
+    loop {
+        create_attempts += 1;
+        let sent = Instant::now();
+        match client.create_sandbox(request.clone()).await {
+            Ok(response) => return Ok(response.into_inner()),
+            // A lock timeout means different things per gateway step. The
+            // pre-record creation guard rejects before any write ran, so the
+            // request stays repeatable as-is. The SSH identity step also
+            // reports this reason, but only after the record was persisted:
+            // that failure is compensated server-side, and the next attempt
+            // resolves through the AlreadyExists cleanup wait below. A `--from`
+            // create whose staged archive was consumed by that step surfaces
+            // the gateway's spent-token error instead of retrying; re-staging
+            // the archive is tracked separately. `request_id` stays empty: a
+            // non-empty one would engage mutation replay and surface the
+            // recorded failure instead of retrying.
+            Err(status) if is_mutation_lock_timeout(&status) => {
+                let remaining = retry.remaining();
+                match retry.plan_create(&status, create_attempts, sent.elapsed()) {
+                    CreateAttemptPlan::Sleep(delay) => {
+                        eprintln!(
+                            "gateway busy ({MUTATION_LOCK_TIMEOUT}); retrying in {} (attempt {}, budget {} left)",
+                            format_retry_delay(delay),
+                            create_attempts + 1,
+                            format_retry_budget(remaining),
+                        );
+                        let message = status.message().to_string();
+                        tokio::time::sleep(delay).await;
+                        // A late timer wake must not start an attempt outside
+                        // the budget; an attempt that starts inside it may
+                        // still overrun, per the retry policy's contract.
+                        if retry.remaining().is_zero() {
+                            return Err(create_timeout_report(&status, create_attempts));
+                        }
+                        lock_timeout = Some(message);
+                    }
+                    CreateAttemptPlan::Stop => {
+                        return Err(create_timeout_report(&status, create_attempts));
+                    }
+                }
+            }
+            // A named create can lose the name to a sandbox that is still
+            // being deleted or still being created. The name frees when
+            // cleanup finishes, so the decision layer below waits, retries, or
+            // stops per phase.
+            Err(status) if status.code() == Code::AlreadyExists => {
+                if name.is_empty() {
+                    return Err(already_exists_report(&status));
+                }
+                let poll_delay = gateway_retry_delay(&status);
+                let mut wait_attempt: u32 = 0;
+                loop {
+                    let remaining = retry.remaining();
+                    if remaining.is_zero() {
+                        // The budget is spent before the poll: surface the
+                        // conflict instead of starting a read that cannot be
+                        // bounded.
+                        return Err(create_conflict_report(
+                            &status,
+                            create_attempts,
+                            lock_timeout.as_deref(),
+                            false,
+                            true,
+                            None,
+                        ));
+                    }
+                    let poll = GetSandboxRequest {
+                        name: name.clone(),
+                        workspace_scope: Some(openshell_core::proto::workspace_selector(
+                            workspace.to_string(),
+                        )),
+                    };
+                    // Bound the read itself: a stuck GetSandbox must not keep
+                    // the retrying create pending past its budget.
+                    let observed = match tokio::time::timeout(remaining, client.get_sandbox(poll))
+                        .await
+                    {
+                        Err(_elapsed) => {
+                            return Err(create_conflict_report(
+                                &status,
+                                create_attempts,
+                                lock_timeout.as_deref(),
+                                false,
+                                true,
+                                None,
+                            ));
+                        }
+                        Ok(result) => match result {
+                            Ok(response) => match response.into_inner().sandbox {
+                                Some(sandbox) => {
+                                    let observed = match sandbox.phase() {
+                                        phase if phase == SandboxPhase::Deleting as i32 => {
+                                            CleanupPhase::Deleting
+                                        }
+                                        phase if phase == SandboxPhase::Provisioning as i32 => {
+                                            CleanupPhase::Provisioning
+                                        }
+                                        _ => CleanupPhase::Live,
+                                    };
+                                    // A missing id cannot identify the holder, so
+                                    // it neither counts as a change nor replaces
+                                    // the recorded id with an empty string.
+                                    let id = sandbox
+                                        .metadata
+                                        .as_ref()
+                                        .map(|metadata| metadata.id.as_str())
+                                        .filter(|id| !id.is_empty());
+                                    // A different id means the name changed hands;
+                                    // waiting on it would watch the wrong holder. A
+                                    // live replacement keeps the name, so it gets
+                                    // the same delete-first hint as a live holder.
+                                    if let (Some(held), Some(id)) = (holder_id.as_deref(), id)
+                                        && held != id
+                                    {
+                                        return Err(create_conflict_report(
+                                            &status,
+                                            create_attempts,
+                                            lock_timeout.as_deref(),
+                                            observed == CleanupPhase::Live,
+                                            false,
+                                            None,
+                                        ));
+                                    }
+                                    if let Some(id) = id {
+                                        holder_id = Some(id.to_string());
+                                    }
+                                    observed
+                                }
+                                None => CleanupPhase::NotFound,
+                            },
+                            Err(not_found) if not_found.code() == Code::NotFound => {
+                                CleanupPhase::NotFound
+                            }
+                            // A transient read failure says nothing about the
+                            // holder: wait one poll interval and ask again while
+                            // the budget allows.
+                            Err(transient) if transient.code() == Code::Unavailable => {
+                                let delay =
+                                    cleanup_wait_delay(poll_delay, wait_attempt, retry.seed);
+                                if delay > retry.remaining() {
+                                    return Err(create_conflict_report(
+                                        &status,
+                                        create_attempts,
+                                        lock_timeout.as_deref(),
+                                        false,
+                                        true,
+                                        None,
+                                    ));
+                                }
+                                eprintln!(
+                                    "sandbox '{name}' holder status unavailable; retrying in {} (budget {} left)",
+                                    format_retry_delay(delay),
+                                    format_retry_budget(retry.remaining()),
+                                );
+                                tokio::time::sleep(delay).await;
+                                wait_attempt += 1;
+                                continue;
+                            }
+                            // Any other read failure says nothing about the holder
+                            // either, but waiting cannot resolve it. Surface the
+                            // name conflict, not the read error, so the caller
+                            // keeps the AlreadyExists contract and the delete-first
+                            // hint.
+                            Err(other) => {
+                                let detail =
+                                    format!("holder status unavailable: {}", other.message());
+                                return Err(create_conflict_report(
+                                    &status,
+                                    create_attempts,
+                                    lock_timeout.as_deref(),
+                                    false,
+                                    false,
+                                    Some(&detail),
+                                ));
+                            }
+                        },
+                    };
+                    if observed != CleanupPhase::NotFound {
+                        not_found_retries = 0;
+                    }
+                    // A provisioning holder is only waited out when an earlier
+                    // attempt of this command may have left it: a lock timeout
+                    // was already observed.
+                    let provenance = if lock_timeout.is_some() {
+                        HolderProvenance::OwnPriorAttempt
+                    } else {
+                        HolderProvenance::OtherCaller
+                    };
+                    match plan_already_exists(
+                        observed,
+                        not_found_retries,
+                        poll_delay,
+                        wait_attempt,
+                        create_attempts,
+                        retry.seed,
+                        provenance,
+                    ) {
+                        AlreadyExistsPlan::Wait(delay) => {
+                            if delay > retry.remaining() {
+                                return Err(create_conflict_report(
+                                    &status,
+                                    create_attempts,
+                                    lock_timeout.as_deref(),
+                                    false,
+                                    true,
+                                    None,
+                                ));
+                            }
+                            eprintln!(
+                                "sandbox '{name}' exists and {}; waiting for cleanup ({}, budget {} left)",
+                                cleanup_phase_progress(observed),
+                                format_retry_delay(delay),
+                                format_retry_budget(retry.remaining()),
+                            );
+                            tokio::time::sleep(delay).await;
+                            wait_attempt += 1;
+                        }
+                        AlreadyExistsPlan::RetryCreate => {
+                            if retry.remaining().is_zero() {
+                                return Err(create_conflict_report(
+                                    &status,
+                                    create_attempts,
+                                    lock_timeout.as_deref(),
+                                    false,
+                                    true,
+                                    None,
+                                ));
+                            }
+                            eprintln!(
+                                "sandbox '{name}' is not visible; retrying the create (budget {} left)",
+                                format_retry_budget(retry.remaining()),
+                            );
+                            not_found_retries += 1;
+                            // The observed holder is gone (NotFound drove this
+                            // retry), so the next conflict starts without a
+                            // recorded id to compare against.
+                            holder_id = None;
+                            break;
+                        }
+                        AlreadyExistsPlan::Stop => {
+                            // A Provisioning holder under OwnPriorAttempt
+                            // reaches Stop only through the attempt cap, which
+                            // the attempt-count annotation already names; only
+                            // another caller's provisioning holder gets the
+                            // attribution.
+                            return Err(create_conflict_report(
+                                &status,
+                                create_attempts,
+                                lock_timeout.as_deref(),
+                                observed == CleanupPhase::Live,
+                                false,
+                                if observed == CleanupPhase::Provisioning
+                                    && provenance == HolderProvenance::OtherCaller
+                                {
+                                    Some("the holder is still being created by another caller")
+                                } else {
+                                    None
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(status) => return Err(miette::miette!(status.to_string())),
+        }
+    }
+}
+
+/// Progress phrase for a holder observed during the cleanup wait.
+fn cleanup_phase_progress(observed: CleanupPhase) -> &'static str {
+    match observed {
+        CleanupPhase::Deleting => "is being deleted",
+        CleanupPhase::Provisioning => "is still being created",
+        CleanupPhase::NotFound | CleanupPhase::Live => "cannot be observed",
+    }
+}
+
 /// Create a sandbox with default settings.
-#[allow(clippy::too_many_arguments)]
 pub async fn sandbox_create(
     server: &str,
-    name: Option<&str>,
-    from: Option<&str>,
     gateway_name: &str,
-    upload: Option<&(String, Option<String>, bool)>,
-    keep: bool,
-    gpu: bool,
-    editor: Option<Editor>,
-    remote: Option<&str>,
-    ssh_key: Option<&str>,
-    providers: &[String],
-    policy: Option<&str>,
-    forward: Option<openshell_core::forward::ForwardSpec>,
-    command: &[String],
-    tty_override: Option<bool>,
-    bootstrap_override: Option<bool>,
-    auto_providers_override: Option<bool>,
+    config: SandboxCreateConfig<'_>,
+    workspace: &str,
     tls: &TlsOptions,
-) -> Result<()> {
+) -> Result<i32> {
+    // Boxed so callers do not hold the whole create flow inline.
+    Box::pin(sandbox_create_boxed(
+        server,
+        gateway_name,
+        config,
+        workspace,
+        tls,
+    ))
+    .await
+}
+
+async fn sandbox_create_boxed(
+    server: &str,
+    gateway_name: &str,
+    config: SandboxCreateConfig<'_>,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<i32> {
+    let SandboxCreateConfig {
+        name,
+        template,
+        parent,
+        from,
+        uploads,
+        keep,
+        gpu_requirements,
+        cpu,
+        memory,
+        driver_config_json,
+        editor,
+        providers,
+        policy,
+        forward,
+        expose,
+        expose_authorization_mode,
+        command,
+        tty_override,
+        auto_providers_override,
+        labels,
+        mut annotations,
+        environment,
+        approval_mode,
+        output,
+        detach,
+        suppress_credential_warnings,
+        restart_policy,
+        provision_timeout_secs,
+        create_retry_timeout_secs,
+    } = config;
+
     if editor.is_some() && !command.is_empty() {
         return Err(miette::miette!(
             "--editor cannot be used with a trailing command; use `openshell sandbox connect <name> --editor ...` after the sandbox is ready"
         ));
     }
+    if !uploads.is_empty() && !command.is_empty() {
+        return Err(miette::miette!(
+            "--upload cannot be combined with a trailing main command yet because uploads complete after the canonical process starts"
+        ));
+    }
+    if output != "table" && !command.is_empty() && !detach {
+        return Err(miette::miette!(
+            "structured output cannot be combined with an attached trailing command; use table output to stream the command or add --detach"
+        ));
+    }
+    if expose == Some(0) {
+        return Err(miette::miette!("--expose port must be in 1..=65535"));
+    }
+    if parent.is_some() && policy.is_some() {
+        return Err(miette::miette!(
+            "child sandboxes use their parent's policy; omit --policy"
+        ));
+    }
+
+    // Plan every upload before provisioning so a rejected one leaves no sandbox.
+    let upload_plans = uploads
+        .iter()
+        .map(|(local_path, _, git_ignore)| sandbox_upload_plan(Path::new(local_path), *git_ignore))
+        .collect::<Result<Vec<_>>>()?;
 
     // Check port availability *before* creating the sandbox so we don't
     // leave an orphaned sandbox behind when the forward would fail.
@@ -1907,186 +1115,380 @@ pub async fn sandbox_create(
         openshell_core::forward::check_port_available(spec)?;
     }
 
-    // Try connecting to the gateway. If the connection fails due to a
-    // connectivity error and bootstrap is allowed, start a new gateway.
-    //
-    // bootstrap_override is Some(false) when:
-    //   - the user passed --no-bootstrap
-    //   - an existing gateway was already resolved (don't replace it)
-    //   - we already bootstrapped once (don't double-bootstrap)
-    let (mut client, effective_server, effective_tls) = match grpc_client(server, tls).await {
-        Ok(c) => (c, server.to_string(), tls.clone()),
-        Err(err) => {
-            if !crate::bootstrap::should_attempt_bootstrap(&err, tls) {
-                return Err(err);
-            }
-            if !crate::bootstrap::confirm_bootstrap(bootstrap_override)? {
-                // The gateway is configured but not reachable. Give the user
-                // actionable recovery steps instead of a raw connection error.
-                eprintln!();
-                eprintln!(
-                    "{} Gateway '{}' is not reachable.",
-                    "!".yellow(),
-                    gateway_name,
-                );
-                eprintln!();
-                eprintln!("  To destroy and recreate the gateway:");
-                eprintln!();
-                eprintln!(
-                    "    {} && {}",
-                    format!("openshell gateway destroy --name {gateway_name}").cyan(),
-                    "openshell gateway start".cyan(),
-                );
-                eprintln!();
-                return Err(err);
-            }
-            let requested_gpu = gpu || from.is_some_and(source_requests_gpu);
-            let (new_tls, new_server, _) =
-                crate::bootstrap::run_bootstrap(remote, ssh_key, requested_gpu).await?;
-            let c = grpc_client(&new_server, &new_tls)
-                .await
-                .wrap_err("bootstrap succeeded but failed to connect to gateway")?;
-            (c, new_server, new_tls)
-        }
-    };
+    let mut client = grpc_client(server, tls).await.wrap_err_with(|| {
+        format!(
+            "failed to connect to gateway '{gateway_name}' at {server}. \
+                 Start the gateway service with the installed package manager, \
+                 or register a different endpoint with `openshell gateway add <endpoint>`."
+        )
+    })?;
+    let effective_server = server.to_string();
+    let effective_tls = tls.clone();
 
-    // Resolve the --from flag into a container image reference, building from
-    // a Dockerfile first if necessary.
-    let image: Option<String> = match from {
-        Some(val) => {
-            let resolved = resolve_from(val)?;
-            match resolved {
-                ResolvedSource::Image(img) => Some(img),
-                ResolvedSource::Dockerfile {
-                    dockerfile,
-                    context,
-                } => {
-                    let tag = build_from_dockerfile(&dockerfile, &context, gateway_name).await?;
-                    Some(tag)
-                }
-            }
-        }
-        None => None,
-    };
-    let requested_gpu = gpu || image.as_deref().is_some_and(image_requests_gpu);
-
-    let inferred_types: Vec<String> = inferred_provider_type(command).into_iter().collect();
-    let configured_providers = ensure_required_providers(
-        &mut client,
-        providers,
-        &inferred_types,
-        auto_providers_override,
-    )
-    .await?;
-
-    let policy = load_sandbox_policy(policy)?;
-
-    let template = image.map(|img| SandboxTemplate {
-        image: img,
-        ..SandboxTemplate::default()
-    });
-
-    let request = CreateSandboxRequest {
-        spec: Some(SandboxSpec {
-            gpu: requested_gpu,
-            policy,
-            providers: configured_providers,
-            template,
-            ..SandboxSpec::default()
-        }),
-        name: name.unwrap_or_default().to_string(),
-    };
-
-    let response = client.create_sandbox(request).await.into_diagnostic()?;
-    let sandbox = response
-        .into_inner()
-        .sandbox
-        .ok_or_else(|| miette::miette!("sandbox missing from response"))?;
-
-    let interactive = std::io::stdout().is_terminal();
-    let persist = sandbox_should_persist(keep, forward.as_ref());
-    let sandbox_name = sandbox.name.clone();
-
-    // Record this sandbox as the last-used for the active gateway only when it
-    // is expected to persist beyond the initial session.
-    if persist && let Some(gateway) = effective_tls.gateway_name() {
-        let _ = save_last_sandbox(gateway, &sandbox_name);
+    // Before anything is staged or created for a child.
+    if let Some(parent) = parent {
+        ensure_gateway_supports_parent(&mut client, parent, workspace).await?;
     }
 
-    // Set up display — interactive terminals get a step-based checklist with
-    // spinners; non-interactive (pipes / CI) get timestamped lines.
-    let mut display = if interactive {
-        Some(ProvisioningDisplay::new())
+    // Provider profiles are import-only, so the catalog lives on the gateway.
+    // Its only consumer is the credential warning, which is advisory: an
+    // unreachable catalog degrades the warning to its generic form rather than
+    // blocking sandbox creation. Nothing else derives authority from it.
+    let profile_catalog = fetch_provider_profile_catalog(&mut client, workspace)
+        .await
+        .unwrap_or_default();
+    warn_credential_env_vars(&environment, &profile_catalog, suppress_credential_warnings);
+
+    if template.is_some()
+        && (from.is_some()
+            || gpu_requirements.is_some()
+            || cpu.is_some()
+            || memory.is_some()
+            || driver_config_json.is_some()
+            || !environment.is_empty())
+    {
+        return Err(miette::miette!(
+            "--template cannot be combined with inline workload flags"
+        ));
+    }
+
+    // Resolve the --from flag into a container image reference, or stage a
+    // rootfs tar on the gateway and retain its single-use staging token.
+    // Template creates resolve workload shape on the gateway and skip --from.
+    let (image, rootfs_tar_token): (Option<String>, Option<String>) = if template.is_some() {
+        (None, None)
+    } else {
+        match from {
+            Some(val) => {
+                let resolved = resolve_from(val)?;
+                match resolved {
+                    ResolvedSource::Image(img) => (Some(img), None),
+                    ResolvedSource::RootfsTar { path } => {
+                        let token =
+                            stage_rootfs_tar(gateway_name, &mut client, workspace, &path).await?;
+                        (None, Some(token))
+                    }
+                }
+            }
+            None => (None, None),
+        }
+    };
+    // A child's providers must already be on its parent, which the gateway
+    // checks, so `--parent` never creates one from local credentials.
+    let configured_providers = if parent.is_some() {
+        child_provider_names(providers)
+    } else {
+        ensure_required_providers(&mut client, providers, auto_providers_override, workspace)
+            .await?
+    };
+
+    let (policy, policy_note) = create_request_policy(
+        parent,
+        policy,
+        std::env::var("OPENSHELL_SANDBOX_POLICY").ok().as_deref(),
+    )?;
+    if let Some(note) = policy_note {
+        eprintln!("{note}");
+    }
+    let resource_limits = if template.is_none() {
+        build_sandbox_resource_limits(cpu, memory)?
+    } else {
+        None
+    };
+    let mut driver_config = if template.is_none() {
+        driver_config_json
+            .map(parse_driver_config_json)
+            .transpose()?
     } else {
         None
     };
 
-    // Print header
-    print_sandbox_header(&sandbox, display.as_ref());
+    if let Some(token) = &rootfs_tar_token {
+        driver_config = Some(merge_rootfs_tar_driver_config(driver_config, token)?);
+    }
 
-    // Set initial active step on the spinner.
-    if let Some(d) = display.as_mut() {
-        d.set_active_step(ProvisioningStep::RequestingSandbox);
+    let inline_template = if image.is_some()
+        || resource_limits.is_some()
+        || driver_config.is_some()
+        || rootfs_tar_token.is_some()
+    {
+        Some(SandboxTemplate {
+            image: image.unwrap_or_default(),
+            resources: resource_limits,
+            driver_config,
+            ..SandboxTemplate::default()
+        })
     } else {
-        let ts = format_timestamp(Duration::ZERO);
-        println!("  {} Requesting compute...", ts.dimmed());
+        None
+    };
+
+    let resource_requirements = gpu_requirements.map(|gpu| ResourceRequirements { gpu: Some(gpu) });
+
+    let main_terminal = tty_override
+        .unwrap_or_else(|| std::io::stdin().is_terminal() && std::io::stdout().is_terminal());
+    // Forward the command as-is. When empty, the gateway persists it empty and
+    // the supervisor resolves the default login shell against the sandbox image
+    // (bash when present, otherwise /bin/sh on minimal images like Alpine).
+    // Baking a shell here would force a shell the image may not ship.
+    let main_command = command.to_vec();
+    let persist = sandbox_should_persist(keep, forward.as_ref(), expose);
+    let create_detaches = detach
+        || (persist
+            && command.is_empty()
+            && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal()));
+    let await_main_process_attachment = output == "table" && editor.is_none() && !create_detaches;
+    if !persist {
+        annotations.insert(
+            "openshell.nvidia.com/retention".to_string(),
+            "ephemeral".to_string(),
+        );
+    }
+    let request = CreateSandboxRequest {
+        parent: parent.unwrap_or_default().to_string(),
+        request_id: String::new(),
+        spec: Some(SandboxSpec {
+            resource_requirements,
+            environment: if template.is_none() {
+                environment
+            } else {
+                HashMap::new()
+            },
+            policy,
+            providers: configured_providers,
+            template: inline_template,
+            command: main_command,
+            tty: main_terminal,
+            restart_policy: match restart_policy {
+                "never" => SandboxRestartPolicy::Never as i32,
+                "on-failure" => SandboxRestartPolicy::OnFailure as i32,
+                "always" => SandboxRestartPolicy::Always as i32,
+                value => return Err(miette::miette!("invalid restart policy '{value}'")),
+            },
+            ..SandboxSpec::default()
+        }),
+        name: name.unwrap_or_default().to_string(),
+        labels,
+        annotations,
+        workspace_scope: Some(openshell_core::proto::workspace_selector(
+            workspace.to_string(),
+        )),
+        await_main_process_attachment,
+        workload_template: template.unwrap_or_default().to_string(),
+        service_exposures: expose
+            .map(|target_port| SandboxServiceExposure {
+                service: String::new(),
+                target_port: u32::from(target_port),
+                authorization_mode: expose_authorization_mode as i32,
+            })
+            .into_iter()
+            .collect(),
+    };
+
+    let create_retry_timeout = resolve_create_retry_timeout(create_retry_timeout_secs);
+    // Box the attempts: the retry loop carries enough state that inlining it
+    // pushes every caller's future past clippy's size lint.
+    let response = if create_retry_timeout.is_zero() {
+        Box::pin(create_sandbox_once(&mut client, request)).await?
+    } else {
+        Box::pin(create_sandbox_with_retry(
+            &mut client,
+            request,
+            workspace,
+            CreateRetry::new(create_retry_timeout, create_retry_seed()),
+        ))
+        .await?
+    };
+    let application_service_urls = response.application_service_urls;
+    let service_urls = response
+        .service_urls
+        .into_iter()
+        .map(|(service, url)| {
+            let url = application_service_urls
+                .get(&service)
+                .cloned()
+                .unwrap_or_else(|| service_url_for_gateway(&url, &effective_server));
+            (service, url)
+        })
+        .collect::<HashMap<_, _>>();
+    let sandbox = response
+        .sandbox
+        .ok_or_else(|| miette::miette!("sandbox missing from response"))?;
+
+    let interactive = std::io::stdout().is_terminal();
+    let sandbox_name = if sandbox.object_name().is_empty() {
+        "unknown".to_string()
+    } else {
+        sandbox.object_name().to_string()
+    };
+
+    // Record this sandbox as the last-used for the active gateway only when it
+    // is expected to persist beyond the initial session.
+    if persist && let Some(gateway) = effective_tls.gateway_name() {
+        let _ = save_last_sandbox(gateway, workspace, &sandbox_name);
+    }
+
+    // Persist `--approval-mode` as a sandbox-scoped setting now that the
+    // sandbox exists. `manual` is the implicit default (no setting needed);
+    // any other value is written so it survives sandbox restarts and can be
+    // flipped later via `openshell settings set <name> proposal_approval_mode`.
+    // If the write fails the sandbox still runs in default `manual` — surface
+    // the recovery command so the user can retry.
+    if approval_mode != "manual" {
+        let setting = parse_cli_setting_value(settings::PROPOSAL_APPROVAL_MODE_KEY, approval_mode)?;
+        match client
+            .update_config(UpdateConfigRequest {
+                sandbox: sandbox_name.clone(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    workspace.to_string(),
+                )),
+                setting_key: settings::PROPOSAL_APPROVAL_MODE_KEY.to_string(),
+                setting_value: Some(setting),
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(_) => {}
+            Err(status) => {
+                eprintln!(
+                    "{} failed to set approval mode '{approval_mode}' on sandbox '{sandbox_name}': {}\n  retry with: openshell settings set {sandbox_name} proposal_approval_mode {approval_mode}",
+                    "warning:".yellow().bold(),
+                    status.message(),
+                );
+            }
+        }
+    }
+
+    let structured_output = output != "table";
+
+    // Set up display — interactive terminals get a step-based checklist with
+    // spinners; non-interactive (pipes / CI) get timestamped lines;
+    // structured output suppresses all stdout progress.
+    let mut display = if structured_output {
+        ProgressOutput::Silent
+    } else if interactive {
+        ProgressOutput::Interactive(ProvisioningDisplay::new())
+    } else {
+        ProgressOutput::Plain
+    };
+
+    if structured_output {
+        eprintln!("Provisioning sandbox (structured output on stdout)...");
+    } else {
+        // Print header
+        print_sandbox_header(&sandbox, display.as_interactive());
+
+        // Set initial active step on the spinner.
+        match &mut display {
+            ProgressOutput::Interactive(d) => {
+                d.set_active_step(ProvisioningStep::RequestingSandbox);
+            }
+            ProgressOutput::Plain => {
+                let ts = format_timestamp(Duration::ZERO);
+                println!("  {} Requesting compute...", ts.dimmed());
+            }
+            ProgressOutput::Silent => {}
+        }
     }
 
     // Non-interactive mode: track start time for timestamps.
     let provision_start = Instant::now();
 
-    // Don't use stop_on_terminal on the server — the Kubernetes CRD may
-    // briefly report a stale Ready status before the controller reconciles
-    // a newly created sandbox.  Instead we handle termination client-side:
-    // we wait until we have observed at least one non-Ready phase followed
-    // by Ready (a genuine Provisioning → Ready transition).
+    // Handle terminal states here so a provisional container exit can wait
+    // for the supervisor's canonical-process result before cleanup.
+    let sandbox_name = sandbox.object_name().to_string();
+    let sandbox_workspace = sandbox.object_workspace().to_string();
     let mut stream = client
         .watch_sandbox(WatchSandboxRequest {
-            id: sandbox.id.clone(),
+            sandbox: sandbox_name.clone(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                sandbox_workspace.clone(),
+            )),
             follow_status: true,
             follow_logs: true,
             follow_events: true,
             log_tail_lines: 200,
-            event_tail: 0,
+            event_tail: 50,
             stop_on_terminal: false,
-            log_since_ms: 0,
+            since_time: None,
             log_sources: vec!["gateway".to_string()],
             log_min_level: String::new(),
+            resume_after_cursor: String::new(),
         })
         .await
         .into_diagnostic()?
         .into_inner();
 
-    let mut last_phase = sandbox.phase;
+    let mut last_phase = sandbox.phase();
+    let mut last_sandbox = sandbox.clone();
     let mut last_error_reason = String::new();
-    let mut last_condition_message = ready_false_condition_message(sandbox.status.as_ref());
-    // Track whether we have seen a non-Ready phase during the watch.
-    let mut saw_non_ready = SandboxPhase::try_from(sandbox.phase) != Ok(SandboxPhase::Ready);
-    let start_time = Instant::now();
-    let provision_timeout = Duration::from_secs(300);
+    let mut last_condition_message = provisioning_blocker_message(sandbox.status.as_ref());
+    let provision_timeout = Duration::from_secs(
+        provision_timeout_secs
+            .map(u64::from)
+            .or_else(|| {
+                std::env::var("OPENSHELL_PROVISION_TIMEOUT")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+            })
+            .unwrap_or(300),
+    );
+    let mut provisioning_idle_deadline = Instant::now() + provision_timeout;
+    // The compute driver can publish ContainerExited while the supervisor's
+    // authoritative canonical-process result is waiting for the same gateway
+    // state lock. Keep watching briefly so the provisional error cannot race
+    // ephemeral cleanup, but retain a deadline for containers that exit before
+    // the supervisor can report a result.
+    let mut provisional_container_exit_deadline: Option<Instant> = None;
     // Track whether we saw the gateway become ready (from log messages).
     let mut saw_gateway_ready = false;
 
     loop {
-        // Compute remaining time so the timeout fires even when the stream
-        // produces no events (e.g. server-side producer died).
-        let remaining = provision_timeout.saturating_sub(start_time.elapsed());
+        // Timeout only when provisioning goes idle. VM first-create can spend
+        // longer than the default timeout pulling and preparing large images,
+        // but only recognized progress events extend the idle deadline. Logs
+        // and generic status churn must not keep a stuck sandbox alive forever.
+        let now = Instant::now();
+        let mut remaining = provisioning_idle_deadline.saturating_duration_since(now);
+        if let Some(deadline) = provisional_container_exit_deadline {
+            remaining = remaining.min(deadline.saturating_duration_since(now));
+        }
+        if remaining.is_zero() {
+            if provisional_container_exit_deadline.is_some() {
+                break;
+            }
+            let timeout_message = provisioning_timeout_message(
+                provision_timeout.as_secs(),
+                resource_requirements.as_ref(),
+                last_condition_message.as_deref(),
+            );
+            if let Some(d) = display.as_interactive_mut() {
+                d.finish_error(&timeout_message);
+            }
+            if display.is_plain() {
+                println!();
+            }
+            return Err(miette::miette!(timeout_message));
+        }
+
         let maybe_item = tokio::time::timeout(remaining, stream.next()).await;
 
         let item = match maybe_item {
             Ok(Some(item)) => item,
             Ok(None) => break, // stream ended
+            Err(_elapsed) if provisional_container_exit_deadline.is_some() => break,
             Err(_elapsed) => {
                 // Timeout fired — the stream was idle for too long.
                 let timeout_message = provisioning_timeout_message(
                     provision_timeout.as_secs(),
-                    requested_gpu,
+                    resource_requirements.as_ref(),
                     last_condition_message.as_deref(),
                 );
-                if let Some(d) = display.as_mut() {
+                if let Some(d) = display.as_interactive_mut() {
                     d.finish_error(&timeout_message);
                 }
-                println!();
+                if display.is_plain() {
+                    println!();
+                }
                 return Err(miette::miette!(timeout_message));
             }
         };
@@ -2094,18 +1496,27 @@ pub async fn sandbox_create(
         let evt = item.into_diagnostic()?;
         match evt.payload {
             Some(openshell_core::proto::sandbox_stream_event::Payload::Sandbox(s)) => {
-                let phase = SandboxPhase::try_from(s.phase).unwrap_or(SandboxPhase::Unknown);
-                last_phase = s.phase;
-                if let Some(message) = ready_false_condition_message(s.status.as_ref()) {
+                let phase = SandboxPhase::try_from(s.phase()).unwrap_or(SandboxPhase::Unknown);
+                last_phase = s.phase();
+                last_sandbox = s.clone();
+                if let Some(message) = provisioning_blocker_message(s.status.as_ref()) {
                     last_condition_message = Some(message);
                 }
 
-                if phase != SandboxPhase::Ready {
-                    saw_non_ready = true;
+                let main_process_result = has_main_process_result(&s);
+                if matches!(
+                    phase,
+                    SandboxPhase::Completed | SandboxPhase::Error | SandboxPhase::Stopped
+                ) && main_process_result
+                {
+                    if let Some(d) = display.as_interactive_mut() {
+                        d.clear();
+                    }
+                    break;
                 }
 
-                // Capture error reason from conditions only when phase is Error
-                // to avoid showing stale transient error reasons
+                // Capture infrastructure error reasons only after excluding a
+                // canonical-command result, which must attach and drain output.
                 if phase == SandboxPhase::Error
                     && let Some(status) = &s.status
                 {
@@ -2117,12 +1528,20 @@ pub async fn sandbox_create(
                                 format!("{}: {}", condition.reason, condition.message);
                         }
                     }
+                    if is_provisional_container_exit(&s) {
+                        provisional_container_exit_deadline.get_or_insert_with(|| {
+                            Instant::now() + PROVISIONAL_CONTAINER_EXIT_RECONCILIATION_TIMEOUT
+                        });
+                        continue;
+                    }
+                    break;
                 }
 
-                // Only accept Ready as terminal after we've observed a
-                // non-Ready phase, proving the controller has reconciled.
-                if saw_non_ready && phase == SandboxPhase::Ready {
-                    if let Some(d) = display.as_mut() {
+                // The gateway owns readiness. Its initial watch snapshot may
+                // already be Ready if provisioning finished before CREATE
+                // returned; requiring an earlier phase would miss that state.
+                if phase == SandboxPhase::Ready {
+                    if let Some(d) = display.as_interactive_mut() {
                         d.clear();
                     }
                     break;
@@ -2135,101 +1554,60 @@ pub async fn sandbox_create(
                 }
             }
             Some(openshell_core::proto::sandbox_stream_event::Payload::Event(ev)) => {
-                // Map Kubernetes events to provisioning steps.
-                // We simplify the display to: Sandbox allocated -> Pulling image -> Ready
-                if let Some(reason) = parse_kube_event_reason(&ev.reason) {
-                    match reason {
-                        KubeEventReason::Scheduled => {
-                            if let Some(d) = display.as_mut() {
-                                d.complete_step_with_label(
-                                    ProvisioningStep::RequestingSandbox,
-                                    "Sandbox allocated",
-                                );
-                                d.set_active_step(ProvisioningStep::PullingSandboxImage);
-                            } else {
-                                let ts = format_timestamp(provision_start.elapsed());
-                                println!("{} Sandbox allocated", ts.dimmed());
-                            }
-                        }
-                        KubeEventReason::Pulling => {
-                            // Extract image name from the event message.
-                            let image_name = ev
-                                .message
-                                .strip_prefix("Pulling image ")
-                                .map_or("", |s| s.trim_matches('"'));
-                            if let Some(d) = display.as_mut() {
-                                d.set_active("Pulling image...");
-                                if !image_name.is_empty() {
-                                    d.set_active_detail(image_name);
-                                }
-                            } else {
-                                let ts = format_timestamp(provision_start.elapsed());
-                                if image_name.is_empty() {
-                                    println!("{} Pulling image...", ts.dimmed());
-                                } else {
-                                    println!("{} Pulling image {image_name}", ts.dimmed());
-                                }
-                            }
-                        }
-                        KubeEventReason::Pulled => {
-                            // Extract image size from message like:
-                            // "Successfully pulled image ... Image size: 620405524 bytes."
-                            let size_label = extract_image_size(&ev.message)
-                                .map(format_bytes)
-                                .unwrap_or_default();
-                            let label = if size_label.is_empty() {
-                                "Image pulled".to_string()
-                            } else {
-                                format!("Image pulled ({})", size_label)
-                            };
-                            if let Some(d) = display.as_mut() {
-                                d.complete_step_with_label(
-                                    ProvisioningStep::PullingSandboxImage,
-                                    &label,
-                                );
-                                d.set_active_step(ProvisioningStep::StartingSandbox);
-                            } else {
-                                let ts = format_timestamp(provision_start.elapsed());
-                                println!("{} {}", ts.dimmed(), label);
-                            }
-                        }
-                        KubeEventReason::Started => {
-                            // Only complete StartingSandbox if we've already completed
-                            // PullingSandboxImage (meaning the container is starting).
-                            if let Some(d) = display.as_mut()
-                                && d.completed_steps
-                                    .contains(&ProvisioningStep::PullingSandboxImage)
-                            {
-                                d.complete_step(ProvisioningStep::StartingSandbox);
-                            }
-                        }
+                let extends_timeout = is_provisioning_progress_event(&ev);
+                // Silent mode suppresses all progress output; only update
+                // the deadline when applicable.
+                let handled = match &mut display {
+                    ProgressOutput::Interactive(d) => {
+                        handle_platform_progress_event(&ev, Some(d), provision_start)
                     }
-                } else if let Some(d) = display.as_mut() {
-                    // Unknown events: show as detail on the current spinner.
-                    if !ev.message.is_empty() {
-                        d.set_active_detail(&ev.message);
+                    ProgressOutput::Plain => {
+                        handle_platform_progress_event(&ev, None, provision_start)
                     }
+                    ProgressOutput::Silent => false,
+                };
+                if handled {
+                    if extends_timeout {
+                        provisioning_idle_deadline = Instant::now() + provision_timeout;
+                    }
+                    continue;
+                }
+                if extends_timeout {
+                    provisioning_idle_deadline = Instant::now() + provision_timeout;
+                }
+
+                if let Some(d) = display.as_interactive_mut()
+                    && !ev.message.is_empty()
+                {
+                    d.set_active_detail(&ev.message);
                 }
             }
             Some(openshell_core::proto::sandbox_stream_event::Payload::Warning(w)) => {
-                if let Some(d) = display.as_mut() {
-                    d.println(&format!("  {} {}", "!".yellow().bold(), w.message.yellow()));
-                } else {
-                    let ts = format_timestamp(provision_start.elapsed());
-                    eprintln!("  {} {} {}", ts.dimmed(), "WARN".yellow(), w.message);
+                match &display {
+                    ProgressOutput::Interactive(d) => {
+                        d.println(&format!("  {} {}", "!".yellow().bold(), w.message.yellow()));
+                    }
+                    ProgressOutput::Plain | ProgressOutput::Silent => {
+                        let ts = format_timestamp(provision_start.elapsed());
+                        eprintln!("  {} {} {}", ts.dimmed(), "WARN".yellow(), w.message);
+                    }
                 }
             }
-            Some(openshell_core::proto::sandbox_stream_event::Payload::DraftPolicyUpdate(_)) => {
+            Some(openshell_core::proto::sandbox_stream_event::Payload::DraftPolicyUpdate(_))
+            | None => {
                 // Draft policy updates are handled in the draft panel, not during provisioning.
             }
-            None => {}
         }
     }
 
     // If we exited the loop without hitting the Ready break, finish the display.
     let final_phase = SandboxPhase::try_from(last_phase).unwrap_or(SandboxPhase::Unknown);
-    if final_phase != SandboxPhase::Ready
-        && let Some(d) = display.as_mut()
+    let final_has_main_process_result = has_main_process_result(&last_sandbox);
+    if !(matches!(
+        final_phase,
+        SandboxPhase::Ready | SandboxPhase::Completed | SandboxPhase::Stopped
+    ) || final_phase == SandboxPhase::Error && final_has_main_process_result)
+        && let Some(d) = display.as_interactive_mut()
     {
         if final_phase == SandboxPhase::Error {
             let msg = if last_error_reason.is_empty() {
@@ -2251,36 +1629,49 @@ pub async fn sandbox_create(
             drop(stream);
             drop(client);
 
-            if let Some((local_path, sandbox_path, git_ignore)) = upload {
-                let dest = sandbox_path.as_deref().unwrap_or("/sandbox");
-                eprintln!("  {} Uploading files to {dest}...", "\u{2022}".dimmed(),);
-                let local = Path::new(local_path);
-                if *git_ignore && let Ok((base_dir, files)) = git_sync_files(local) {
-                    sandbox_sync_up_files(
-                        &effective_server,
-                        &sandbox_name,
-                        &base_dir,
-                        &files,
-                        dest,
-                        &effective_tls,
-                    )
-                    .await?;
-                } else if local.exists() {
-                    sandbox_sync_up(
-                        &effective_server,
-                        &sandbox_name,
-                        local,
-                        dest,
-                        &effective_tls,
-                    )
-                    .await?;
+            let upload_count = uploads.len();
+            for (idx, ((local_path, sandbox_path, _), upload_plan)) in
+                uploads.iter().zip(upload_plans).enumerate()
+            {
+                let dest = sandbox_path.as_deref();
+                let dest_display = dest.unwrap_or("~");
+                if upload_count > 1 {
+                    eprintln!(
+                        "  {} Uploading [{}/{}] files to {dest_display}...",
+                        "\u{2022}".dimmed(),
+                        idx + 1,
+                        upload_count,
+                    );
+                } else {
+                    eprintln!(
+                        "  {} Uploading files to {dest_display}...",
+                        "\u{2022}".dimmed(),
+                    );
                 }
-                eprintln!("  {} Files uploaded", "\u{2713}".green().bold(),);
+                // Boxed so the upload state machine lives on the heap instead of
+                // inflating the `sandbox_create` future (clippy::large_futures).
+                Box::pin(crate::ssh::sandbox_upload_planned(
+                    upload_plan,
+                    &effective_server,
+                    &sandbox_name,
+                    Some(sandbox.object_id()),
+                    Path::new(local_path),
+                    dest,
+                    &effective_tls,
+                    workspace,
+                ))
+                .await
+                .wrap_err_with(|| {
+                    format!(
+                        "Sandbox '{sandbox_name}' was created and still exists.\nRetry the upload with 'openshell sandbox upload', or remove the sandbox with 'openshell sandbox delete'",
+                    )
+                })?;
+                eprintln!("  {} Files uploaded", "\u{2713}".green().bold());
             }
 
             // If --forward was requested, start the background port forward
             // *before* running the command so that long-running processes
-            // (e.g. `openclaw gateway`) are reachable immediately.
+            // (e.g. a web gateway) are reachable immediately.
             if let Some(ref spec) = forward {
                 sandbox_forward(
                     &effective_server,
@@ -2288,6 +1679,7 @@ pub async fn sandbox_create(
                     spec,
                     true, // background
                     &effective_tls,
+                    workspace,
                 )
                 .await?;
                 eprintln!(
@@ -2302,6 +1694,29 @@ pub async fn sandbox_create(
                 );
             }
 
+            if let Some(target_port) = expose
+                && !structured_output
+            {
+                eprintln!(
+                    "  {} Exposed sandbox {sandbox_name} service on 127.0.0.1:{target_port}",
+                    "\u{2713}".green().bold(),
+                );
+                if let Some(url) = service_urls.get("").filter(|url| !url.is_empty()) {
+                    eprintln!("  Access at: {url}");
+                } else {
+                    eprintln!("  {NO_PUBLIC_SERVICE_URL}");
+                }
+            }
+
+            if structured_output {
+                let mut value = sandbox_to_json(&last_sandbox);
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("service_urls".to_string(), serde_json::json!(service_urls));
+                }
+                crate::output::print_output_single(output, &value, Clone::clone)?;
+                return Ok(0);
+            }
+
             if let Some(editor) = editor {
                 let ssh_gateway_name = effective_tls.gateway_name().unwrap_or(gateway_name);
                 sandbox_connect_editor(
@@ -2310,54 +1725,31 @@ pub async fn sandbox_create(
                     &sandbox_name,
                     editor,
                     &effective_tls,
+                    workspace,
                 )
                 .await?;
-                return Ok(());
+                return Ok(0);
             }
 
-            if command.is_empty() {
-                let connect_result = if persist {
-                    sandbox_connect(&effective_server, &sandbox_name, &effective_tls).await
-                } else {
-                    crate::ssh::sandbox_connect_without_exec(
-                        &effective_server,
-                        &sandbox_name,
-                        &effective_tls,
-                    )
-                    .await
-                };
-
-                return finalize_sandbox_create_session(
-                    &effective_server,
-                    &sandbox_name,
-                    persist,
-                    connect_result,
-                    &effective_tls,
-                )
-                .await;
+            // An explicit trailing command is foreground regardless of TTY
+            // detection. Only --detach opts out. Scratch shells retain the
+            // non-interactive implicit-detach behavior.
+            if detach
+                || (persist
+                    && command.is_empty()
+                    && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal()))
+            {
+                return Ok(0);
             }
 
-            // Resolve TTY mode: explicit --tty / --no-tty wins, otherwise
-            // auto-detect from the local terminal.
-            let tty = tty_override.unwrap_or_else(|| {
-                std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
-            });
-            let exec_result = if persist {
-                sandbox_exec(
-                    &effective_server,
-                    &sandbox_name,
-                    command,
-                    tty,
-                    &effective_tls,
-                )
-                .await
+            let connect_result = if persist {
+                sandbox_connect(&effective_server, &sandbox_name, &effective_tls, workspace).await
             } else {
-                crate::ssh::sandbox_exec_without_exec(
+                crate::ssh::sandbox_connect_without_exec(
                     &effective_server,
                     &sandbox_name,
-                    command,
-                    tty,
                     &effective_tls,
+                    workspace,
                 )
                 .await
             };
@@ -2366,22 +1758,82 @@ pub async fn sandbox_create(
                 &effective_server,
                 &sandbox_name,
                 persist,
-                exec_result,
+                connect_result,
+                workspace,
                 &effective_tls,
+                gateway_name,
+            )
+            .await
+        }
+        SandboxPhase::Completed | SandboxPhase::Stopped | SandboxPhase::Error
+            if final_has_main_process_result =>
+        {
+            drop(stream);
+            drop(client);
+            if detach {
+                return Ok(0);
+            }
+            let connect_result = crate::ssh::sandbox_connect_terminal_main(
+                &effective_server,
+                &sandbox_name,
+                &effective_tls,
+                workspace,
+            )
+            .await;
+            finalize_sandbox_create_session(
+                &effective_server,
+                &sandbox_name,
+                persist,
+                connect_result,
+                workspace,
+                &effective_tls,
+                gateway_name,
             )
             .await
         }
         SandboxPhase::Error => {
-            if last_error_reason.is_empty() {
-                Err(miette::miette!(
-                    "sandbox entered error phase while provisioning"
-                ))
-            } else {
-                Err(miette::miette!(
-                    "sandbox entered error phase while provisioning: {}",
-                    last_error_reason
-                ))
-            }
+            drop(stream);
+            drop(client);
+            let timed_out_provisioning = last_sandbox
+                .status
+                .as_ref()
+                .and_then(|status| status.provisioning.as_ref())
+                .filter(|record| record.timeout_time.is_some());
+            let create_result = timed_out_provisioning.map_or_else(
+                || {
+                    if last_error_reason.is_empty() {
+                        Err(miette::miette!(
+                            "sandbox entered error phase while provisioning"
+                        ))
+                    } else {
+                        Err(miette::miette!(
+                            "sandbox entered error phase while provisioning: {}",
+                            last_error_reason
+                        ))
+                    }
+                },
+                |record| {
+                    Err(miette::miette!(
+                        "{}",
+                        retained_sandbox_timeout_message(&sandbox_name, &last_error_reason, record)
+                    ))
+                },
+            );
+            finalize_sandbox_create_session(
+                &effective_server,
+                &sandbox_name,
+                persist
+                    || last_sandbox
+                        .status
+                        .as_ref()
+                        .and_then(|status| status.provisioning.as_ref())
+                        .is_some_and(|record| record.timeout_time.is_some()),
+                create_result,
+                workspace,
+                &effective_tls,
+                gateway_name,
+            )
+            .await
         }
         _ => Err(miette::miette!(
             "sandbox provisioning stream ended before reaching terminal phase"
@@ -2389,170 +1841,317 @@ pub async fn sandbox_create(
     }
 }
 
-/// The default community sandbox registry prefix.
-///
-/// Bare sandbox names (e.g., `openclaw`) are expanded to
-/// `{prefix}/{name}:latest` using this value.  Override with the
-/// `OPENSHELL_COMMUNITY_REGISTRY` environment variable.
-const DEFAULT_COMMUNITY_REGISTRY: &str = "ghcr.io/nvidia/openshell-community/sandboxes";
+/// Use the persisted phase to select recovery guidance. Preparation may expire
+/// before any policy is evaluated, so it must not tell the user to repair policy.
+fn retained_sandbox_timeout_message(
+    sandbox_name: &str,
+    error_reason: &str,
+    record: &openshell_core::proto::SandboxProvisioning,
+) -> String {
+    let recovery = if record.preparation_deadline.is_some() && record.admission_start_time.is_none()
+    {
+        "check image preparation and supervisor startup diagnostics and the gateway's `image_preparation_timeout_seconds` budget"
+    } else {
+        "repair its configuration"
+    };
+    format!(
+        "{error_reason}\nSandbox '{sandbox_name}' was retained. Inspect it with `openshell sandbox get {sandbox_name}`; {recovery}, then run `openshell sandbox start {sandbox_name}` after cleanup completes."
+    )
+}
 
 /// Resolved source for the `--from` flag on `sandbox create`.
+#[derive(Debug)]
 enum ResolvedSource {
     /// A ready-to-use container image reference.
     Image(String),
-    /// A Dockerfile that must be built and pushed before creating the sandbox.
-    Dockerfile {
-        dockerfile: PathBuf,
-        context: PathBuf,
-    },
+    /// A flat rootfs tar archive (`.tar`, `.tar.gz`, `.tgz`) to stage for the
+    /// VM compute driver.
+    RootfsTar { path: PathBuf },
 }
 
-/// Classify the `--from` value into an image reference or a Dockerfile that
-/// needs building.
+/// Classify the `--from` value into an image reference or a rootfs tar to stage
+/// for the VM driver.
 ///
 /// Resolution order:
-/// 1. Existing file whose name contains "Dockerfile" → build from file.
-/// 2. Existing directory that contains a `Dockerfile` → build from directory.
-/// 3. Value contains `/`, `:`, or `.` → treat as a full image reference.
-/// 4. Otherwise → community sandbox name, expanded via the registry prefix.
+/// 1. Existing file with `.tar`, `.tar.gz`, or `.tgz` extension → rootfs tar archive.
+/// 2. Local Dockerfile and directory paths → an actionable build-and-tag error.
+/// 3. Other explicit local paths → an actionable error.
+/// 4. Any other value is passed through as an explicit image reference.
 fn resolve_from(value: &str) -> Result<ResolvedSource> {
     let path = Path::new(value);
 
-    // 1. Existing file that looks like a Dockerfile.
-    if path.is_file() {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_default();
-        let lower = name.to_lowercase();
-        if lower.contains("dockerfile") || lower.ends_with(".dockerfile") {
-            let dockerfile = path
-                .canonicalize()
-                .into_diagnostic()
-                .wrap_err_with(|| format!("failed to resolve path: {}", path.display()))?;
-            let context = dockerfile
-                .parent()
-                .ok_or_else(|| miette::miette!("Dockerfile has no parent directory"))?
-                .to_path_buf();
-            return Ok(ResolvedSource::Dockerfile {
-                dockerfile,
-                context,
-            });
-        }
+    if path.is_file() && filename_looks_like_rootfs_tar(path) {
+        let tar_path = path
+            .canonicalize()
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to resolve path: {}", path.display()))?;
+        return Ok(ResolvedSource::RootfsTar { path: tar_path });
     }
 
-    // 2. Existing directory containing a Dockerfile.
-    if path.is_dir() {
-        let candidate = path.join("Dockerfile");
-        if candidate.is_file() {
-            let context = path
-                .canonicalize()
-                .into_diagnostic()
-                .wrap_err_with(|| format!("failed to resolve path: {}", path.display()))?;
-            let dockerfile = context.join("Dockerfile");
-            return Ok(ResolvedSource::Dockerfile {
-                dockerfile,
-                context,
-            });
+    if value_looks_like_local_path(value) {
+        if !path.exists() && filename_looks_like_rootfs_tar(path) {
+            return Err(miette::miette!(
+                "local --from path does not exist: {}",
+                path.display()
+            ));
         }
+
+        let build_context = if path.is_dir() {
+            path.display().to_string()
+        } else {
+            path.parent()
+                .map(|p| p.display().to_string())
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| ".".to_string())
+        };
         return Err(miette::miette!(
-            "No Dockerfile found in directory: {}",
-            path.display()
+            "'--from' no longer builds local Dockerfiles or directories: {}\n\
+             Build and tag the image with the container engine used by the gateway, then pass the resulting image reference:\n  \
+             docker build -t <image> {}  # Docker gateway\n  \
+             podman build -t <image> {}  # Podman gateway\n  \
+             openshell sandbox create --from <image>\n\
+             If the gateway cannot access the selected engine's local image store (for example, a remote or Kubernetes gateway), push the image to a registry that the gateway can pull from.",
+            path.display(),
+            build_context,
+            build_context,
         ));
     }
 
-    // 3. Looks like a full image reference (contains / : or .).
-    if value.contains('/') || value.contains(':') || value.contains('.') {
-        return Ok(ResolvedSource::Image(value.to_string()));
-    }
-
-    // 4. Community sandbox name.
-    let prefix = std::env::var("OPENSHELL_COMMUNITY_REGISTRY")
-        .unwrap_or_else(|_| DEFAULT_COMMUNITY_REGISTRY.to_string());
-    let prefix = prefix.trim_end_matches('/');
-    Ok(ResolvedSource::Image(format!("{prefix}/{value}:latest")))
+    Ok(ResolvedSource::Image(value.to_string()))
 }
 
-fn source_requests_gpu(source: &str) -> bool {
-    if let Ok(resolved) = resolve_from(source) {
-        match resolved {
-            ResolvedSource::Image(image) => image_requests_gpu(&image),
-            ResolvedSource::Dockerfile { .. } => false,
-        }
-    } else {
-        false
-    }
+#[allow(clippy::case_sensitive_file_extension_comparisons)] // already lowercased
+fn filename_looks_like_rootfs_tar(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    let lower = name.to_lowercase();
+    lower.ends_with(".tar.gz") || lower.ends_with(".tar") || lower.ends_with(".tgz")
 }
 
-fn image_requests_gpu(image: &str) -> bool {
-    let image_name = image
-        .rsplit('/')
-        .next()
-        .unwrap_or(image)
-        .split([':', '@'])
-        .next()
-        .unwrap_or(image)
-        .to_ascii_lowercase();
-
-    image_name.contains("gpu")
+fn value_looks_like_local_path(value: &str) -> bool {
+    let path = Path::new(value);
+    path.is_absolute()
+        || matches!(value, "." | "..")
+        || value.starts_with("./")
+        || value.starts_with("../")
+        || value.starts_with("~/")
+        || value_looks_like_bare_dockerfile_name(value)
 }
 
-/// Build a Dockerfile and push the resulting image into the gateway.
+fn value_looks_like_bare_dockerfile_name(value: &str) -> bool {
+    !value.contains('/')
+        && !value.contains(':')
+        && Path::new(value)
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().to_lowercase().contains("dockerfile"))
+}
+
+fn rootfs_tar_sources_supported_for_gateway(metadata: Option<&GatewayMetadata>) -> bool {
+    !metadata.is_some_and(|metadata| metadata.is_remote)
+}
+
+/// Ask the gateway for a staging slot, then copy the archive into it.
 ///
-/// Returns the image tag that was built so the caller can use it for sandbox
-/// creation.
-async fn build_from_dockerfile(
-    dockerfile: &Path,
-    context: &Path,
+/// The gateway owns the destination: it allocates a request-scoped directory
+/// and returns a single-use token. We never name a path of our own choosing,
+/// so a request cannot reach for another caller's archive or an arbitrary host
+/// file. Returns the token to pass on `CreateSandbox`.
+async fn stage_rootfs_tar(
     gateway_name: &str,
+    client: &mut GrpcClient,
+    workspace: &str,
+    tar_path: &Path,
 ) -> Result<String> {
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let tag = format!("openshell/sandbox-from:{timestamp}");
+    let metadata = get_gateway_metadata(gateway_name);
+    if !rootfs_tar_sources_supported_for_gateway(metadata.as_ref()) {
+        return Err(miette!(
+            "local rootfs tar sources are only supported for local gateways; gateway '{}' is remote",
+            gateway_name
+        ));
+    }
 
+    let file_name = tar_path
+        .file_name()
+        .ok_or_else(|| miette!("rootfs tar path has no filename"))?
+        .to_string_lossy()
+        .into_owned();
+    let source_meta = tokio::fs::metadata(tar_path)
+        .await
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to read {}", tar_path.display()))?;
+
+    // The gateway rejects a driver that cannot take rootfs tar sources, and an
+    // archive over its configured limit, before allocating anything.
+    let slot = client
+        .begin_rootfs_tar_staging(BeginRootfsTarStagingRequest {
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+            file_name,
+            size_bytes: source_meta.len(),
+        })
+        .await
+        .into_diagnostic()
+        .wrap_err("failed to allocate a rootfs tar staging slot on the gateway")?
+        .into_inner();
+
+    let staged_path = PathBuf::from(&slot.upload_path);
     eprintln!(
-        "Building image {} from {}",
-        tag.cyan(),
-        dockerfile.display()
+        "Staging rootfs tar {} for gateway '{}'",
+        tar_path.display().to_string().cyan(),
+        gateway_name,
     );
-    eprintln!("  {} {}", "Context:".dimmed(), context.display());
-    eprintln!("  {} {}", "Gateway:".dimmed(), gateway_name);
+    // Enforced while streaming, so an archive that grows after the size check
+    // above still cannot exceed the limit.
+    if let Err(err) = copy_with_byte_limit(tar_path, &staged_path, slot.max_bytes).await {
+        // The staging directory belongs to the gateway, which reclaims it when
+        // the slot expires. Removing it here would reach into its state.
+        return Err(miette!(
+            "failed to stage rootfs tar to {}: {err}",
+            staged_path.display()
+        ));
+    }
     eprintln!();
 
-    let mut on_log = |msg: String| {
-        eprintln!("  {msg}");
+    Ok(slot.staging_token)
+}
+
+/// Copy `src` to `dst`, aborting if total bytes written exceeds `limit`.
+/// A limit of 0 disables enforcement.
+async fn copy_with_byte_limit(
+    src: &Path,
+    dst: &Path,
+    limit: u64,
+) -> std::result::Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut reader = tokio::fs::File::open(src)
+        .await
+        .map_err(|e| format!("open source: {e}"))?;
+    let mut writer = tokio::fs::File::create(dst)
+        .await
+        .map_err(|e| format!("create destination: {e}"))?;
+
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("read: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if limit > 0 && total > limit {
+            return Err(format!(
+                "{} exceeds the {} byte limit",
+                src.display(),
+                limit
+            ));
+        }
+        writer
+            .write_all(&buf[..n])
+            .await
+            .map_err(|e| format!("write: {e}"))?;
+    }
+    Ok(())
+}
+
+/// `driver_config` key for the VM compute driver. The gateway forwards only
+/// `template.driver_config.<driver_name>` to the selected driver, so VM
+/// settings must be nested under this key or they are dropped.
+const VM_DRIVER_CONFIG_KEY: &str = "vm";
+/// VM `driver_config` field naming the gateway-issued staging slot. The
+/// gateway swaps it for the resolved archive path before the driver sees it.
+const ROOTFS_TAR_TOKEN_FIELD: &str = "rootfs_tar_staging_token";
+
+/// Merge the staging token into `driver_config.vm`, preserving any VM settings
+/// the caller already supplied through `--driver-config-json`.
+fn merge_rootfs_tar_driver_config(
+    base: Option<prost_types::Struct>,
+    staging_token: &str,
+) -> Result<prost_types::Struct> {
+    use prost_types::{Struct, Value, value::Kind};
+
+    let mut config = base.unwrap_or_default();
+    let vm = config
+        .fields
+        .entry(VM_DRIVER_CONFIG_KEY.to_string())
+        .or_insert_with(|| Value {
+            kind: Some(Kind::StructValue(Struct::default())),
+        });
+
+    let Some(Kind::StructValue(vm_config)) = vm.kind.as_mut() else {
+        return Err(miette!(
+            "--driver-config-json '{VM_DRIVER_CONFIG_KEY}' must be an object"
+        ));
     };
 
-    openshell_bootstrap::build::build_and_push_image(
-        dockerfile,
-        &tag,
-        context,
-        gateway_name,
-        &HashMap::new(),
-        &mut on_log,
-    )
-    .await?;
+    if vm_config.fields.contains_key(ROOTFS_TAR_TOKEN_FIELD) {
+        return Err(miette!(
+            "--driver-config-json already sets {VM_DRIVER_CONFIG_KEY}.{ROOTFS_TAR_TOKEN_FIELD}; \
+             remove it or drop the rootfs tar from --from"
+        ));
+    }
 
-    eprintln!();
-    eprintln!(
-        "{} Image {} is available in the gateway.",
-        "✓".green().bold(),
-        tag.cyan(),
+    vm_config.fields.insert(
+        ROOTFS_TAR_TOKEN_FIELD.to_string(),
+        Value {
+            kind: Some(Kind::StringValue(staging_token.to_string())),
+        },
     );
-    eprintln!();
 
-    Ok(tag)
+    Ok(config)
 }
 
-/// Load sandbox policy YAML.
+/// Load a sandbox policy file, YAML or Cedar.
 ///
 /// Resolution order: `--policy` flag > `OPENSHELL_SANDBOX_POLICY` env var.
 /// Returns `None` when no policy source is configured, allowing the server
-/// to apply its own default.
+/// to apply its own default. A Cedar file is carried as-is; the gateway
+/// validates it.
 fn load_sandbox_policy(cli_path: Option<&str>) -> Result<Option<SandboxPolicy>> {
     openshell_policy::load_sandbox_policy(cli_path)
+}
+
+/// A child's `--provider` names as given, each once, like a root's.
+fn child_provider_names(providers: &[String]) -> Vec<String> {
+    let mut names = Vec::with_capacity(providers.len());
+    for name in providers {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    names
+}
+
+const IGNORED_POLICY_ENV_NOTE: &str =
+    "note: OPENSHELL_SANDBOX_POLICY is ignored; child sandboxes use their parent's policy";
+
+/// The policy a create request sends, from `--policy` or else the
+/// `OPENSHELL_SANDBOX_POLICY` value. A child uses its parent's policy, so with
+/// `--parent` no source is read; the note says so when the variable is set.
+/// A Cedar file is carried as-is; the gateway validates it.
+fn create_request_policy(
+    parent: Option<&str>,
+    cli_path: Option<&str>,
+    env_path: Option<&str>,
+) -> Result<(Option<SandboxPolicy>, Option<&'static str>)> {
+    if parent.is_some() {
+        return Ok((None, env_path.map(|_| IGNORED_POLICY_ENV_NOTE)));
+    }
+    let Some(path) = cli_path.or(env_path) else {
+        return Ok((None, None));
+    };
+    Ok((
+        Some(openshell_policy::parse_sandbox_policy_file_auto(
+            Path::new(path),
+        )?),
+        None,
+    ))
 }
 
 /// Sync files to or from a sandbox.
@@ -2566,10 +2165,10 @@ pub async fn sandbox_sync_command(
     down: Option<&str>,
     dest: Option<&str>,
     tls: &TlsOptions,
+    workspace: &str,
 ) -> Result<()> {
     match (up, down) {
         (Some(local_path), None) => {
-            let sandbox_dest = dest.unwrap_or("/sandbox");
             let local = Path::new(local_path);
             if !local.exists() {
                 return Err(miette::miette!(
@@ -2577,18 +2176,15 @@ pub async fn sandbox_sync_command(
                     local.display()
                 ));
             }
-            eprintln!("Syncing {} -> sandbox:{}", local.display(), sandbox_dest);
-            sandbox_sync_up(server, name, local, sandbox_dest, tls).await?;
+            let dest_display = dest.unwrap_or("~");
+            eprintln!("Syncing {} -> sandbox:{}", local.display(), dest_display);
+            sandbox_sync_up(server, name, local, dest, tls, workspace).await?;
             eprintln!("{} Sync complete", "✓".green().bold());
         }
         (None, Some(sandbox_path)) => {
-            let local_dest = Path::new(dest.unwrap_or("."));
-            eprintln!(
-                "Syncing sandbox:{} -> {}",
-                sandbox_path,
-                local_dest.display()
-            );
-            sandbox_sync_down(server, name, sandbox_path, local_dest, tls).await?;
+            let local_dest = dest.unwrap_or(".");
+            eprintln!("Syncing sandbox:{sandbox_path} -> {local_dest}");
+            sandbox_sync_down(server, name, sandbox_path, local_dest, tls, workspace).await?;
             eprintln!("{} Sync complete", "✓".green().bold());
         }
         _ => {
@@ -2600,13 +2196,60 @@ pub async fn sandbox_sync_command(
     Ok(())
 }
 
+pub async fn sandbox_get(
+    server: &str,
+    name: &str,
+    policy_only: bool,
+    output: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let mut stdout = Vec::new();
+    sandbox_get_to_writer(
+        server,
+        name,
+        policy_only,
+        output,
+        workspace,
+        tls,
+        &mut stdout,
+    )
+    .await?;
+    if !stdout.is_empty() {
+        std::io::stdout()
+            .lock()
+            .write_all(&stdout)
+            .into_diagnostic()?;
+    }
+    Ok(())
+}
+
 /// Fetch a sandbox by name.
-pub async fn sandbox_get(server: &str, name: &str, tls: &TlsOptions) -> Result<()> {
+///
+/// Policy always comes from [`GetSandboxConfig`] (effective active policy, sandbox
+/// or global). With `policy_only`, prints only that YAML to stdout; otherwise
+/// prints sandbox metadata and the same policy with formatted YAML.
+#[doc(hidden)]
+pub async fn sandbox_get_to_writer<W>(
+    server: &str,
+    name: &str,
+    policy_only: bool,
+    output: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+    stdout: &mut W,
+) -> Result<()>
+where
+    W: Write + Send,
+{
     let mut client = grpc_client(server, tls).await?;
 
     let response = client
         .get_sandbox(GetSandboxRequest {
             name: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
         })
         .await
         .into_diagnostic()?;
@@ -2615,16 +2258,235 @@ pub async fn sandbox_get(server: &str, name: &str, tls: &TlsOptions) -> Result<(
         .sandbox
         .ok_or_else(|| miette::miette!("sandbox missing from response"))?;
 
+    let config_result = client
+        .get_sandbox_config(GetSandboxConfigRequest {
+            name: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+            ..Default::default()
+        })
+        .await;
+    let config = match config_result {
+        Ok(response) => response.into_inner(),
+        Err(_) if !policy_only && configuration_failure_message(&sandbox).is_some() => {
+            // An invalid desired policy must not hide the status needed to
+            // repair it. Keep payload-only reads strict.
+            GetSandboxConfigResponse {
+                configuration_error: configuration_failure_message(&sandbox)
+                    .unwrap_or_default()
+                    .to_string(),
+                ..Default::default()
+            }
+        }
+        Err(error) => return Err(error).into_diagnostic(),
+    };
+    if policy_only {
+        let Some(ref policy) = config.policy else {
+            return Err(miette::miette!(
+                "no active policy configured for this sandbox"
+            ));
+        };
+        let yaml_str = openshell_policy::serialize_sandbox_policy(policy)
+            .wrap_err("failed to serialize policy to YAML")?;
+        stdout.write_all(yaml_str.as_bytes()).into_diagnostic()?;
+        return Ok(());
+    }
+
+    let detail_json = sandbox_detail_to_json(&sandbox, &config)?;
+    if crate::output::print_output_single(output, &detail_json, Clone::clone)? {
+        return Ok(());
+    }
+
     println!("{}", "Sandbox:".cyan().bold());
     println!();
-    println!("  {} {}", "Id:".dimmed(), sandbox.id);
-    println!("  {} {}", "Name:".dimmed(), sandbox.name);
-    println!("  {} {}", "Namespace:".dimmed(), sandbox.namespace);
-    println!("  {} {}", "Phase:".dimmed(), phase_name(sandbox.phase));
+    let id = if sandbox.object_id().is_empty() {
+        "unknown"
+    } else {
+        sandbox.object_id()
+    };
+    let name = if sandbox.object_name().is_empty() {
+        "unknown"
+    } else {
+        sandbox.object_name()
+    };
+    println!("  {} {}", "Id:".dimmed(), id);
+    println!("  {} {}", "Name:".dimmed(), name);
+    println!("  {} {}", "Phase:".dimmed(), phase_name(sandbox.phase()));
+    if let Some(status) = sandbox.status.as_ref() {
+        for condition in &status.conditions {
+            if !condition.status.eq_ignore_ascii_case("false") {
+                continue;
+            }
+            let label = match condition.r#type.as_str() {
+                "Ready" => "Ready:",
+                "ConfigurationReady" | "DesiredConfigurationReady" => "Configuration:",
+                _ => continue,
+            };
+            println!(
+                "  {} {}: {}",
+                label.dimmed(),
+                condition.reason,
+                condition.message
+            );
+        }
+    }
+    if let Some(exit_code) = sandbox.status.as_ref().and_then(|status| status.exit_code) {
+        println!("  {} {}", "Exit Code:".dimmed(), exit_code);
+    }
+    println!(
+        "  {} {}",
+        "Resource version:".dimmed(),
+        sandbox.metadata.as_ref().map_or(0, |m| m.resource_version)
+    );
+    println!(
+        "  {} {}",
+        "Restart policy:".dimmed(),
+        sandbox
+            .spec
+            .as_ref()
+            .map_or("never", |spec| { restart_policy_name(spec.restart_policy) })
+    );
+    if let Some(status) = sandbox.status.as_ref() {
+        println!(
+            "  {} {}",
+            "Main process instance:".dimmed(),
+            if status.main_process_instance_id.is_empty() {
+                "-"
+            } else {
+                &status.main_process_instance_id
+            }
+        );
+        println!(
+            "  {} {}",
+            "Last exit code:".dimmed(),
+            status
+                .exit_code
+                .map_or_else(|| "-".to_string(), |code| code.to_string())
+        );
+        if let Some(last_termination) = status
+            .conditions
+            .iter()
+            .find(|condition| condition.r#type == "LastTermination")
+        {
+            println!(
+                "  {} {}",
+                "Last termination:".dimmed(),
+                last_termination.message
+            );
+        }
+        println!("  {} {}", "Restart count:".dimmed(), status.restart_count);
+        println!(
+            "  {} {}",
+            "Next restart:".dimmed(),
+            status.next_restart_time.as_ref().map_or_else(
+                || "-".to_string(),
+                |time| format_epoch_ms(proto_timestamp_ms(Some(time))),
+            )
+        );
+    }
 
-    if let Some(spec) = &sandbox.spec
-        && let Some(policy) = &spec.policy
+    // Display labels if present
+    if let Some(metadata) = &sandbox.metadata
+        && !metadata.labels.is_empty()
     {
+        println!("  {} ", "Labels:".dimmed());
+        let mut labels: Vec<_> = metadata.labels.iter().collect();
+        labels.sort_by_key(|(k, _)| *k);
+        for (key, value) in labels {
+            println!("    {key}: {value}");
+        }
+    }
+
+    if let Some(metadata) = &sandbox.metadata
+        && !metadata.annotations.is_empty()
+    {
+        println!("  {} ", "Annotations:".dimmed());
+        let mut annotations: Vec<_> = metadata.annotations.iter().collect();
+        annotations.sort_by_key(|(k, _)| *k);
+        for (key, value) in annotations {
+            println!("    {key}: {value}");
+        }
+    }
+
+    if let Some(provenance) = &sandbox.created_from_workload_template {
+        println!(
+            "  {} {}@{}",
+            "Workload template:".dimmed(),
+            provenance.name,
+            provenance.resource_version
+        );
+    }
+
+    if let Some(status) = &sandbox.status
+        && !status.conditions.is_empty()
+    {
+        println!("  {}", "Conditions:".dimmed());
+        for condition in &status.conditions {
+            for (index, line) in sandbox_condition_display_lines(condition)
+                .iter()
+                .enumerate()
+            {
+                let prefix = if index == 0 { "- " } else { "  " };
+                println!("    {prefix}{line}");
+            }
+        }
+    }
+
+    if let Some(status) = &sandbox.status
+        && !status.endpoint_statuses.is_empty()
+    {
+        println!("  {}", "Tool server connections:".dimmed());
+        for endpoint in &status.endpoint_statuses {
+            for (index, line) in endpoint_status_display_lines(endpoint).iter().enumerate() {
+                let prefix = if index == 0 { "- " } else { "  " };
+                println!("    {prefix}{line}");
+            }
+        }
+        println!(
+            "    Results come from observed MCP over HTTP traffic. They do not check current availability or tool-call success."
+        );
+    }
+
+    if let Some(observation) = sandbox
+        .status
+        .as_ref()
+        .and_then(|status| status.last_token_grant_failure.as_deref())
+    {
+        println!("  {}", "Last token grant failure:".dimmed());
+        for line in token_grant_failure_display_lines(observation) {
+            println!("    {line}");
+        }
+    }
+
+    let policy_from_global = config.policy_source == PolicySource::Global as i32;
+    println!(
+        "  {} {}",
+        "Policy source:".dimmed(),
+        if policy_from_global {
+            "global"
+        } else {
+            "sandbox"
+        }
+    );
+    let revision = if policy_from_global {
+        if config.global_policy_version > 0 {
+            Some(config.global_policy_version)
+        } else if config.version > 0 {
+            Some(config.version)
+        } else {
+            None
+        }
+    } else if config.version > 0 {
+        Some(config.version)
+    } else {
+        None
+    };
+    if let Some(rev) = revision {
+        println!("  {} {}", "Revision:".dimmed(), rev);
+    }
+
+    if let Some(ref policy) = config.policy {
         println!();
         print_sandbox_policy(policy);
     }
@@ -2632,80 +2494,1050 @@ pub async fn sandbox_get(server: &str, name: &str, tls: &TlsOptions) -> Result<(
     Ok(())
 }
 
-/// Print a single YAML line with dimmed keys and regular values.
-fn print_yaml_line(line: &str) {
-    // Find leading whitespace
-    let trimmed = line.trim_start();
-    let indent = &line[..line.len() - trimmed.len()];
-
-    // Handle list items
-    if let Some(rest) = trimmed.strip_prefix("- ") {
-        print!("{indent}");
-        print!("{}", "- ".dimmed());
-        print!("{rest}");
-        println!();
-        return;
-    }
-
-    // Handle key: value pairs
-    if let Some(colon_pos) = trimmed.find(':') {
-        let key = &trimmed[..colon_pos];
-        let after_colon = &trimmed[colon_pos + 1..];
-
-        print!("{indent}");
-        print!("{}", key.dimmed());
-        print!("{}", ":".dimmed());
-
-        if after_colon.is_empty() {
-            // Key with nested content (no value on this line)
-        } else if let Some(value) = after_colon.strip_prefix(' ') {
-            // Key: value
-            print!(" {value}");
-        } else {
-            // Shouldn't happen in valid YAML, but handle it
-            print!("{after_colon}");
-        }
-        println!();
-        return;
-    }
-
-    // Plain line (shouldn't happen often in YAML)
-    println!("{line}");
+fn local_terminal_size() -> Option<(u32, u32)> {
+    crossterm::terminal::size()
+        .ok()
+        .map(|(cols, rows)| (u32::from(cols), u32::from(rows)))
 }
 
-/// Print sandbox policy as YAML with dimmed keys.
-fn print_sandbox_policy(policy: &SandboxPolicy) {
-    println!("{}", "Policy:".cyan().bold());
-    println!();
-    if let Ok(yaml_str) = openshell_policy::serialize_sandbox_policy(policy) {
-        // Indent the YAML output and skip the initial "---" line
-        for line in yaml_str.lines() {
-            if line == "---" {
-                continue;
+const MAX_EXEC_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_EXEC_STDIN_BYTES: usize = 4 * 1024 * 1024;
+
+/// How long `sandbox exec` waits for piped stdin to reach EOF before it starts
+/// the command and streams the rest of the input as it arrives.
+///
+/// Small pipes such as `echo x | openshell sandbox exec ...` close well within
+/// this window and keep using the single-request path that older gateways
+/// need. A pipe that stays open (a CI runner, a supervisor, a harness that
+/// never closes stdin) must not block the command: after the grace period the
+/// command starts and stdin is forwarded until EOF or until the command exits.
+const EXEC_STDIN_UNARY_GRACE: Duration = Duration::from_millis(200);
+
+/// Piped stdin as collected by [`collect_piped_stdin`].
+enum PipedStdin {
+    /// stdin reached EOF within the grace period; `prefix` holds all of it.
+    Complete(Vec<u8>),
+    /// stdin is still open. `prefix` is what arrived so far; `rest` delivers
+    /// the remaining chunks until EOF.
+    Open {
+        prefix: Vec<u8>,
+        rest: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    },
+}
+
+/// Read a pipe on a detached OS thread and hand its bytes over in chunks.
+///
+/// A plain `std::thread` rather than `spawn_blocking`, so runtime shutdown
+/// never waits on a thread parked in `read(2)`. The thread exits at EOF, on a
+/// read error, or when the receiver is dropped.
+fn spawn_piped_stdin_reader(
+    mut reader: impl PipedInput,
+) -> tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(64);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => return,
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                // Processes that inherit the same stdin share its open file
+                // description, so another process may have made it
+                // nonblocking. Wait for input instead of failing.
+                #[cfg(unix)]
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    if let Err(error) = wait_until_readable(&reader) {
+                        let _ = tx.blocking_send(Err(error));
+                        return;
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.blocking_send(Err(error));
+                    return;
+                }
+                Ok(n) => {
+                    if tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                        return;
+                    }
+                }
             }
-            print!("  ");
-            print_yaml_line(line);
+        }
+    });
+    rx
+}
+
+/// Input the piped-stdin reader accepts. On Unix it must expose a descriptor
+/// so a nonblocking stream can be waited on.
+#[cfg(unix)]
+trait PipedInput: Read + std::os::fd::AsFd + Send + 'static {}
+#[cfg(unix)]
+impl<T: Read + std::os::fd::AsFd + Send + 'static> PipedInput for T {}
+#[cfg(not(unix))]
+trait PipedInput: Read + Send + 'static {}
+#[cfg(not(unix))]
+impl<T: Read + Send + 'static> PipedInput for T {}
+
+/// Block until `reader` has input or reaches end of file.
+#[cfg(unix)]
+fn wait_until_readable(reader: &impl std::os::fd::AsFd) -> std::io::Result<()> {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    let mut fds = [PollFd::new(reader.as_fd(), PollFlags::POLLIN)];
+    loop {
+        match poll(&mut fds, PollTimeout::NONE) {
+            Err(nix::errno::Errno::EINTR) => {}
+            result => return result.map(drop).map_err(std::io::Error::from),
         }
     }
+}
+
+/// Collect piped stdin until EOF or until `grace` elapses, whichever comes
+/// first. Input beyond `limit` bytes is rejected with the upload hint.
+async fn collect_piped_stdin(
+    mut rx: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    grace: Duration,
+    limit: usize,
+) -> Result<PipedStdin> {
+    let deadline = tokio::time::Instant::now() + grace;
+    let mut prefix = Vec::new();
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(Ok(chunk))) => {
+                prefix.extend_from_slice(&chunk);
+                if prefix.len() > limit {
+                    return Err(piped_stdin_limit_error());
+                }
+            }
+            Ok(Some(Err(error))) => return Err(error).into_diagnostic(),
+            Ok(None) => return Ok(PipedStdin::Complete(prefix)),
+            Err(_elapsed) => return Ok(PipedStdin::Open { prefix, rest: rx }),
+        }
+    }
+}
+
+fn piped_stdin_limit_error() -> miette::Report {
+    miette::miette!("piped stdin exceeds the 4 MiB limit; use `sandbox upload` for larger input")
+}
+
+/// Execute a command in a running sandbox via gRPC, streaming output to the terminal.
+///
+/// Returns the remote command's exit code, or an error if the event stream
+/// closes before the command reports an exit status.
+#[allow(clippy::too_many_arguments, clippy::implicit_hasher)]
+pub async fn sandbox_exec_grpc(
+    server: &str,
+    name: &str,
+    command: &[String],
+    workdir: Option<&str>,
+    timeout_seconds: u32,
+    tty_override: Option<bool>,
+    environment: &HashMap<String, String>,
+    no_login_shell: bool,
+    tls: &TlsOptions,
+    workspace: &str,
+) -> Result<i32> {
+    let mut client = grpc_client(server, tls).await?;
+
+    // Resolve sandbox name to id.
+    let response = client
+        .get_sandbox(with_owner_hint(GetSandboxRequest {
+            name: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+        }))
+        .await
+        .into_diagnostic()?;
+    let replica = owner_replica(&response);
+    let sandbox = response
+        .into_inner()
+        .sandbox
+        .ok_or_else(|| miette::miette!("sandbox not found"))?;
+
+    // Verify the sandbox is ready before issuing the exec.
+    if SandboxPhase::try_from(sandbox.phase()) != Ok(SandboxPhase::Ready) {
+        return Err(miette::miette!(
+            "sandbox '{}' is not ready (phase: {}); wait for it to reach Ready state",
+            name,
+            phase_name(sandbox.phase())
+        ));
+    }
+
+    // Resolve TTY mode: explicit --tty / --no-tty wins, otherwise auto-detect.
+    let stdin_is_terminal = std::io::stdin().is_terminal();
+    let tty = tty_override.unwrap_or_else(|| stdin_is_terminal && std::io::stdout().is_terminal());
+
+    // Preserve unary exec for small pipes, including older gateways whose
+    // interactive RPC closes the SSH channel when stdin reaches EOF. Retain
+    // the existing 4 MiB input cap because the supervisor's process stdin
+    // queue is unbounded; larger input should use file upload instead.
+    //
+    // Never block on stdin EOF before starting the command: a pipe that stays
+    // open (CI runners, harnesses) would otherwise hang the exec forever
+    // without the gateway ever seeing the request. After a short grace period
+    // the command starts and the remaining input streams until EOF.
+    let (stdin_prefix, stdin_rest) = if stdin_is_terminal {
+        (Vec::new(), None)
+    } else {
+        match collect_piped_stdin(
+            spawn_piped_stdin_reader(std::io::stdin()),
+            EXEC_STDIN_UNARY_GRACE,
+            MAX_EXEC_STDIN_BYTES,
+        )
+        .await?
+        {
+            PipedStdin::Complete(prefix) => (prefix, None),
+            PipedStdin::Open { prefix, rest } => (prefix, Some(rest)),
+        }
+    };
+
+    let (cols, rows) = if tty {
+        local_terminal_size().unwrap_or((80, 24))
+    } else {
+        (0, 0)
+    };
+    let mut request = ExecSandboxRequest {
+        request_id: String::new(),
+        sandbox: name.to_string(),
+        workspace_scope: Some(openshell_core::proto::workspace_selector(
+            workspace.to_string(),
+        )),
+        command: command.to_vec(),
+        workdir: workdir.unwrap_or_default().to_string(),
+        environment: environment.clone(),
+        execution_timeout: proto_execution_timeout(timeout_seconds)?,
+        stdin: stdin_prefix,
+        tty,
+        cols,
+        rows,
+        no_login_shell,
+    };
+
+    let stdin_for_size_check = std::mem::take(&mut request.stdin);
+    let start_request_bytes = request.encoded_len();
+    request.stdin = stdin_for_size_check;
+    if start_request_bytes > MAX_EXEC_REQUEST_BYTES {
+        return Err(miette::miette!(
+            "exec command or environment exceeds the gateway's 1 MiB message limit"
+        ));
+    }
+    if (tty && stdin_is_terminal)
+        || stdin_rest.is_some()
+        || request.encoded_len() > MAX_EXEC_REQUEST_BYTES
+    {
+        return sandbox_exec_streaming_grpc(
+            client,
+            &sandbox,
+            command,
+            workdir,
+            timeout_seconds,
+            environment,
+            no_login_shell,
+            tty,
+            stdin_is_terminal,
+            std::mem::take(&mut request.stdin),
+            stdin_rest,
+            replica.as_ref(),
+        )
+        .await;
+    }
+
+    // Make the streaming gRPC call.
+    let retry = replica.is_some().then(|| request.clone());
+    let mut stream = match (
+        client
+            .exec_sandbox(routed_to(request, replica.as_ref()))
+            .await,
+        retry,
+    ) {
+        (Err(status), Some(request)) if retry_unrouted(replica.as_ref(), &status) => {
+            client.exec_sandbox(request).await
+        }
+        (response, _) => response,
+    }
+    .into_diagnostic()?
+    .into_inner();
+
+    // Stream output to terminal in real-time.
+    let mut exit_code = 0i32;
+    let mut exit_seen = false;
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
+
+    while let Some(event) = stream.next().await {
+        let event = event.into_diagnostic()?;
+        match event.payload {
+            Some(exec_sandbox_event::Payload::Stdout(out)) => {
+                let mut handle = stdout.lock();
+                handle.write_all(&out.data).into_diagnostic()?;
+                handle.flush().into_diagnostic()?;
+            }
+            Some(exec_sandbox_event::Payload::Stderr(err)) => {
+                let mut handle = stderr.lock();
+                handle.write_all(&err.data).into_diagnostic()?;
+                handle.flush().into_diagnostic()?;
+            }
+            Some(exec_sandbox_event::Payload::Exit(exit)) => {
+                exit_code = exit.exit_code;
+                exit_seen = true;
+            }
+            None => {}
+        }
+    }
+
+    // A stream that closes without an Exit event means we never observed the
+    // command's outcome. The server treats the same condition as a relay
+    // failure; mirror that here so exit 0 stays meaningful.
+    if !exit_seen {
+        return Err(miette::miette!(
+            "sandbox exec relay closed before the command reported an exit status"
+        ));
+    }
+
+    Ok(exit_code)
+}
+
+pub async fn service_forward_tcp(
+    server: &str,
+    name: &str,
+    local: Option<&str>,
+    target_host: &str,
+    target_port: u16,
+    tls: &TlsOptions,
+    workspace: &str,
+) -> Result<()> {
+    let (bind_addr, bind_port) = parse_tcp_forward_spec(local, target_port)?;
+    let mut client = grpc_client(server, tls).await?;
+
+    let mut replica = fetch_ready_sandbox_for_forward(&mut client, name, workspace).await?;
+
+    let listener = tokio::net::TcpListener::bind((bind_addr.as_str(), bind_port))
+        .await
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to bind local forward on {bind_addr}:{bind_port}"))?;
+    let local_addr = listener
+        .local_addr()
+        .into_diagnostic()
+        .wrap_err("failed to read local forward address")?;
+    eprintln!(
+        "{} Forwarding {} -> {}:{} in sandbox {} via gRPC",
+        "✓".green().bold(),
+        local_addr,
+        target_host,
+        target_port,
+        name,
+    );
+
+    let sandbox_name = name.to_string();
+    let sandbox_workspace = workspace.to_string();
+    let (fatal_tx, mut fatal_rx) = tokio::sync::mpsc::channel::<String>(1);
+    // Set once this forward learns that the gateway predates principal-authorized
+    // TCP forwards and still requires a `CreateSshSession` token per connection.
+    let legacy_session_tokens = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut health_check = tokio::time::interval(Duration::from_secs(2));
+    health_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            Some(reason) = fatal_rx.recv() => {
+                return Err(miette::miette!("service forward stopped: {reason}"));
+            }
+
+            _ = health_check.tick() => {
+                replica = fetch_ready_sandbox_for_forward(&mut client, name, workspace).await?;
+            }
+
+            accepted = listener.accept() => {
+                let (socket, peer) = accepted
+                    .into_diagnostic()
+                    .wrap_err("failed to accept local forward connection")?;
+                set_tcp_nodelay_best_effort(&socket);
+                let mut client = client.clone();
+                let sandbox_name = sandbox_name.clone();
+                let sandbox_workspace = sandbox_workspace.clone();
+                let target_host = target_host.to_string();
+                let service_id = format!("service-forward:{name}:{target_host}:{target_port}");
+                let fatal_tx = fatal_tx.clone();
+                let legacy_session_tokens = legacy_session_tokens.clone();
+                let replica = replica.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = forward_one_tcp_connection(
+                        &mut client,
+                        socket,
+                        sandbox_name,
+                        sandbox_workspace,
+                        target_host,
+                        target_port,
+                        service_id,
+                        legacy_session_tokens,
+                        replica.as_ref(),
+                    )
+                    .await
+                    {
+                        tracing::warn!(peer = %peer, error = %err, "service forward connection failed");
+                        if err.fatal {
+                            let _ = fatal_tx.send(err.message).await;
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+async fn create_forward_session_token(
+    client: &mut GrpcClient,
+    sandbox_name: &str,
+    workspace: &str,
+) -> std::result::Result<String, ForwardTcpConnectionError> {
+    let response = client
+        .create_ssh_session(CreateSshSessionRequest {
+            sandbox: sandbox_name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+        })
+        .await
+        .map_err(ForwardTcpConnectionError::from_status)?;
+    Ok(response.into_inner().token)
+}
+
+/// Older gateways reject a token-less `ForwardTcp` init with this
+/// `Unauthenticated` status; newer ones authorize TCP targets on the caller's
+/// principal and only demand a token for SSH targets.
+fn forward_requires_session_token(status: &Status) -> bool {
+    status.code() == Code::Unauthenticated
+        && status.message().contains("authorization_token is required")
+}
+
+/// Confirm the sandbox is still ready, returning the replica that owns it.
+async fn fetch_ready_sandbox_for_forward(
+    client: &mut GrpcClient,
+    name: &str,
+    workspace: &str,
+) -> Result<Option<AsciiMetadataValue>> {
+    let response = match client
+        .get_sandbox(with_owner_hint(GetSandboxRequest {
+            name: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+        }))
+        .await
+    {
+        Ok(response) => response,
+        Err(status) if status.code() == Code::NotFound => {
+            return Err(miette::miette!(
+                "sandbox '{name}' no longer exists; stopping service forward"
+            ));
+        }
+        Err(status) => return Err(status).into_diagnostic(),
+    };
+
+    let replica = owner_replica(&response);
+    let sandbox = response
+        .into_inner()
+        .sandbox
+        .ok_or_else(|| miette::miette!("sandbox '{name}' not found"))?;
+
+    if SandboxPhase::try_from(sandbox.phase()) != Ok(SandboxPhase::Ready) {
+        return Err(miette::miette!(
+            "sandbox '{}' is no longer ready (phase: {}); stopping service forward",
+            name,
+            phase_name(sandbox.phase())
+        ));
+    }
+
+    Ok(replica)
+}
+
+#[derive(Debug)]
+struct ForwardTcpConnectionError {
+    message: String,
+    fatal: bool,
+}
+
+impl ForwardTcpConnectionError {
+    fn transient(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            fatal: false,
+        }
+    }
+
+    fn from_status(status: Status) -> Self {
+        let fatal = matches!(status.code(), Code::NotFound | Code::FailedPrecondition);
+        Self {
+            message: status.to_string(),
+            fatal,
+        }
+    }
+}
+
+impl std::fmt::Display for ForwardTcpConnectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ForwardTcpConnectionError {}
+
+fn parse_tcp_forward_spec(local: Option<&str>, default_port: u16) -> Result<(String, u16)> {
+    let Some(spec) = local else {
+        return Ok(("127.0.0.1".to_string(), default_port));
+    };
+
+    if let Some(pos) = spec.rfind(':') {
+        let addr = &spec[..pos];
+        let port_str = &spec[pos + 1..];
+        if let Ok(port) = port_str.parse::<u16>() {
+            if addr.is_empty() {
+                return Err(miette::miette!("bind address is required before ':'"));
+            }
+            return Ok((addr.to_string(), port));
+        }
+    }
+
+    let port: u16 = spec.parse().map_err(|_| {
+        miette::miette!("invalid local forward spec '{spec}': expected [bind_address:]port")
+    })?;
+    Ok(("127.0.0.1".to_string(), port))
+}
+
+#[allow(clippy::too_many_arguments)] // one connection's sandbox, target, and authorization context
+async fn forward_one_tcp_connection(
+    client: &mut GrpcClient,
+    socket: tokio::net::TcpStream,
+    sandbox_name: String,
+    workspace: String,
+    target_host: String,
+    target_port: u16,
+    service_id: String,
+    legacy_session_tokens: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    replica: Option<&AsciiMetadataValue>,
+) -> std::result::Result<(), ForwardTcpConnectionError> {
+    let mut init = TcpForwardInit {
+        sandbox: sandbox_name.clone(),
+        workspace: workspace.clone(),
+        service_id,
+        target: Some(tcp_forward_init::Target::Tcp(TcpRelayTarget {
+            host: target_host,
+            port: u32::from(target_port),
+        })),
+        // The gateway authorizes TCP forwards on this client's credentials for
+        // every stream, so no per-connection session token is minted unless the
+        // gateway turns out to predate that (`forward_requires_session_token`),
+        // which this forward remembers in `legacy_session_tokens`.
+        authorization_token: String::new(),
+    };
+
+    let mut session_token = None;
+    if legacy_session_tokens.load(std::sync::atomic::Ordering::Relaxed) {
+        match create_forward_session_token(client, &sandbox_name, &workspace).await {
+            Ok(token) => {
+                init.authorization_token.clone_from(&token);
+                session_token = Some(token);
+            }
+            Err(err) => {
+                drain_and_shutdown_local_socket(socket).await;
+                return Err(err);
+            }
+        }
+    }
+
+    let opened = match open_forward_tcp_stream(client, init.clone(), replica).await {
+        Ok(opened) => opened,
+        Err(status) if session_token.is_none() && forward_requires_session_token(&status) => {
+            tracing::info!(
+                "gateway requires an SSH session token per forwarded connection; \
+                 minting one per connection for the rest of this forward"
+            );
+            legacy_session_tokens.store(true, std::sync::atomic::Ordering::Relaxed);
+            let token = match create_forward_session_token(client, &sandbox_name, &workspace).await
+            {
+                Ok(token) => token,
+                Err(err) => {
+                    drain_and_shutdown_local_socket(socket).await;
+                    return Err(err);
+                }
+            };
+            init.authorization_token.clone_from(&token);
+            session_token = Some(token);
+            match open_forward_tcp_stream(client, init, replica).await {
+                Ok(opened) => opened,
+                Err(status) => {
+                    drain_and_shutdown_local_socket(socket).await;
+                    revoke_forward_session_token(client, session_token).await;
+                    return Err(ForwardTcpConnectionError::from_status(status));
+                }
+            }
+        }
+        Err(status) => {
+            drain_and_shutdown_local_socket(socket).await;
+            revoke_forward_session_token(client, session_token).await;
+            return Err(ForwardTcpConnectionError::from_status(status));
+        }
+    };
+
+    let result = bridge_local_socket_to_forward_stream(socket, opened).await;
+    revoke_forward_session_token(client, session_token).await;
+    result
+}
+
+/// An open `ForwardTcp` stream: the sender for local-to-gateway frames and the
+/// gateway-to-local response stream.
+type OpenForwardTcpStream = (
+    tokio::sync::mpsc::Sender<TcpForwardFrame>,
+    tonic::Streaming<TcpForwardFrame>,
+);
+
+async fn open_forward_tcp_stream(
+    client: &mut GrpcClient,
+    init: TcpForwardInit,
+    replica: Option<&AsciiMetadataValue>,
+) -> std::result::Result<OpenForwardTcpStream, Status> {
+    let init = TcpForwardFrame {
+        payload: Some(openshell_core::proto::tcp_forward_frame::Payload::Init(
+            init,
+        )),
+    };
+    let (tx, response) = crate::ssh::open_forward_tcp(client, init, replica).await;
+    Ok((tx, response?.into_inner()))
+}
+
+async fn revoke_forward_session_token(client: &mut GrpcClient, token: Option<String>) {
+    if let Some(token) = token {
+        let _ = client
+            .revoke_ssh_session(RevokeSshSessionRequest {
+                allow_missing: true,
+                token,
+            })
+            .await;
+    }
+}
+
+async fn bridge_local_socket_to_forward_stream(
+    socket: tokio::net::TcpStream,
+    (tx, response): OpenForwardTcpStream,
+) -> std::result::Result<(), ForwardTcpConnectionError> {
+    let (local_read, local_write) = socket.into_split();
+    relay_local_socket(local_read, local_write, tx, response).await
+}
+
+/// Relay bytes between a local socket and a forward stream.
+///
+/// When the target closes first, half-close the local socket but keep sending
+/// client data until the client closes, so a target that only half-closes
+/// still receives the rest of the request.
+async fn relay_local_socket<R, W, S>(
+    mut local_read: R,
+    mut local_write: W,
+    tx: tokio::sync::mpsc::Sender<TcpForwardFrame>,
+    mut response: S,
+) -> std::result::Result<(), ForwardTcpConnectionError>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin,
+    S: tokio_stream::Stream<Item = Result<TcpForwardFrame, Status>> + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let to_gateway = tokio::spawn(async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = local_read.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            if tx
+                .send(TcpForwardFrame {
+                    payload: Some(openshell_core::proto::tcp_forward_frame::Payload::Data(
+                        buf[..n].to_vec(),
+                    )),
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    });
+
+    while let Some(frame) = response
+        .next()
+        .await
+        .transpose()
+        .map_err(ForwardTcpConnectionError::from_status)?
+    {
+        let Some(openshell_core::proto::tcp_forward_frame::Payload::Data(data)) = frame.payload
+        else {
+            continue;
+        };
+        if data.is_empty() {
+            continue;
+        }
+        local_write
+            .write_all(&data)
+            .await
+            .map_err(|err| ForwardTcpConnectionError::transient(err.to_string()))?;
+    }
+
+    let _ = local_write.shutdown().await;
+    let _ = to_gateway.await;
+    Ok(())
+}
+
+async fn drain_and_shutdown_local_socket(mut socket: tokio::net::TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut buf = [0u8; 4096];
+    while matches!(
+        tokio::time::timeout(Duration::from_millis(25), socket.read(&mut buf)).await,
+        Ok(Ok(n)) if n != 0
+    ) {}
+    let _ = socket.shutdown().await;
+}
+
+struct RawModeGuard;
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+}
+
+#[cfg(unix)]
+struct TaskGuard(tokio::task::JoinHandle<()>);
+
+#[cfg(unix)]
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sandbox_exec_streaming_grpc(
+    mut client: GrpcClient,
+    sandbox: &Sandbox,
+    command: &[String],
+    workdir: Option<&str>,
+    timeout_seconds: u32,
+    environment: &HashMap<String, String>,
+    no_login_shell: bool,
+    tty: bool,
+    stdin_is_terminal: bool,
+    stdin_prefix: Vec<u8>,
+    stdin_rest: Option<tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>>,
+    replica: Option<&AsciiMetadataValue>,
+) -> Result<i32> {
+    #[cfg(unix)]
+    use openshell_core::proto::ExecSandboxWindowResize;
+    use openshell_core::proto::{ExecSandboxInput, exec_sandbox_input};
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let (cols, rows) = if tty {
+        local_terminal_size().unwrap_or((80, 24))
+    } else {
+        (0, 0)
+    };
+
+    // The start message carries the exec metadata.
+    let start = ExecSandboxInput {
+        payload: Some(exec_sandbox_input::Payload::Start(ExecSandboxRequest {
+            request_id: String::new(),
+            sandbox: sandbox.object_name().to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                (sandbox.object_workspace()).to_string(),
+            )),
+            command: command.to_vec(),
+            workdir: workdir.unwrap_or_default().to_string(),
+            environment: environment.clone(),
+            no_login_shell,
+            execution_timeout: proto_execution_timeout(timeout_seconds)?,
+            stdin: Vec::new(),
+            tty,
+            cols,
+            rows,
+        })),
+    };
+
+    let (mut input_tx, input_rx) = tokio::sync::mpsc::channel::<ExecSandboxInput>(64);
+    input_tx.send(start.clone()).await.into_diagnostic()?;
+    let mut stream = match client
+        .exec_sandbox_interactive(routed_to(ReceiverStream::new(input_rx), replica))
+        .await
+    {
+        Err(status) if retry_unrouted(replica, &status) => {
+            let (tx, rx) = tokio::sync::mpsc::channel::<ExecSandboxInput>(64);
+            tx.send(start).await.into_diagnostic()?;
+            input_tx = tx;
+            client
+                .exec_sandbox_interactive(ReceiverStream::new(rx))
+                .await
+        }
+        response => response,
+    }
+    .into_diagnostic()?
+    .into_inner();
+
+    // Raw mode is only appropriate for an interactive terminal, not a pipe.
+    let raw_guard = if tty && stdin_is_terminal {
+        crossterm::terminal::enable_raw_mode().into_diagnostic()?;
+        Some(RawModeGuard)
+    } else {
+        None
+    };
+
+    // Stdin reader on a detached OS thread. Using std::thread (not
+    // spawn_blocking) so the tokio runtime shutdown doesn't wait for a
+    // thread blocked on stdin.read(). The thread exits when the channel
+    // closes (blocking_send returns Err) or stdin hits EOF.
+    let stdin_tx = input_tx.clone();
+    let (stdin_result_tx, mut stdin_result_rx) = tokio::sync::oneshot::channel();
+    if let Some(mut rest) = stdin_rest {
+        // Piped stdin that was still open when the command started: the
+        // reader thread from `spawn_piped_stdin_reader` already owns stdin,
+        // so forward its chunks here after the collected prefix. The 4 MiB
+        // cap covers the prefix and the streamed remainder together.
+        tokio::spawn(async move {
+            let mut forwarded = 0usize;
+            let result = async {
+                for chunk in stdin_prefix.chunks(4096) {
+                    forwarded += chunk.len();
+                    if stdin_tx
+                        .send(ExecSandboxInput {
+                            payload: Some(exec_sandbox_input::Payload::Stdin(chunk.to_vec())),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                }
+                while let Some(chunk) = rest.recv().await {
+                    let chunk = chunk?;
+                    forwarded += chunk.len();
+                    if forwarded > MAX_EXEC_STDIN_BYTES {
+                        return Err(std::io::Error::new(
+                            ErrorKind::InvalidInput,
+                            "streamed stdin exceeds the 4 MiB limit; the command may have processed partial input; use `sandbox upload` for larger input",
+                        ));
+                    }
+                    if stdin_tx
+                        .send(ExecSandboxInput {
+                            payload: Some(exec_sandbox_input::Payload::Stdin(chunk)),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            let _ = stdin_result_tx.send(result);
+        });
+    } else {
+        std::thread::spawn(move || {
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = [0u8; 4096];
+            let result = (|| {
+                for chunk in stdin_prefix.chunks(buf.len()) {
+                    if stdin_tx
+                        .blocking_send(ExecSandboxInput {
+                            payload: Some(exec_sandbox_input::Payload::Stdin(chunk.to_vec())),
+                        })
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                }
+                loop {
+                    match stdin.read(&mut buf) {
+                        Ok(0) => return Ok(()),
+                        Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                        Err(error) => return Err(error),
+                        Ok(n) => {
+                            if stdin_tx
+                                .blocking_send(ExecSandboxInput {
+                                    payload: Some(exec_sandbox_input::Payload::Stdin(
+                                        buf[..n].to_vec(),
+                                    )),
+                                })
+                                .is_err()
+                            {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            })();
+            let _ = stdin_result_tx.send(result);
+        });
+    }
+
+    // SIGWINCH handler: forward terminal resize events.
+    #[cfg(unix)]
+    let resize_task = if tty && stdin_is_terminal {
+        let resize_tx = input_tx.clone();
+        Some(tokio::spawn(async move {
+            let mut sig =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
+                    .expect("failed to register SIGWINCH handler");
+            while sig.recv().await.is_some() {
+                if let Some((cols, rows)) = local_terminal_size() {
+                    let msg = ExecSandboxInput {
+                        payload: Some(exec_sandbox_input::Payload::Resize(
+                            ExecSandboxWindowResize { cols, rows },
+                        )),
+                    };
+                    if resize_tx.send(msg).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let _resize_guard = resize_task.map(TaskGuard);
+
+    // Keep a sender until the reader confirms clean EOF. On a read error,
+    // cancel the response stream before the gateway can treat channel EOF as
+    // successful completion of a partial command.
+    let mut pipe_input_tx = Some(input_tx);
+
+    let mut exit_code = 0i32;
+    let mut exit_seen = false;
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
+
+    let mut stdin_reader_done = false;
+    loop {
+        let event = tokio::select! {
+            result = &mut stdin_result_rx, if !stdin_reader_done => {
+                stdin_reader_done = true;
+                match result.into_diagnostic()? {
+                    Ok(()) => {
+                        let sender = pipe_input_tx.take().expect("stdin sender is held until EOF");
+                        drop(sender);
+                    }
+                    Err(error) => {
+                        let sender = pipe_input_tx.take().expect("stdin sender is held until EOF");
+                        // A clean request EOF would make the gateway execute
+                        // the truncated input. An invalid frame makes the
+                        // gateway abort the command instead.
+                        let abort = ExecSandboxInput { payload: None };
+                        if tokio::time::timeout(Duration::from_secs(5), sender.send(abort))
+                            .await
+                            .is_err()
+                        {
+                            // Keep the request body open if a blocked remote
+                            // stdin prevents delivery of the abort frame.
+                            std::mem::forget(sender);
+                        }
+                        drop(stream);
+                        return Err(error).into_diagnostic();
+                    }
+                }
+                continue;
+            }
+            event = stream.next() => event,
+        };
+        let Some(event) = event else { break };
+        let event = event.into_diagnostic()?;
+        match event.payload {
+            Some(exec_sandbox_event::Payload::Stdout(out)) => {
+                let mut handle = stdout.lock();
+                handle.write_all(&out.data).into_diagnostic()?;
+                handle.flush().into_diagnostic()?;
+            }
+            Some(exec_sandbox_event::Payload::Stderr(err)) => {
+                let mut handle = stderr.lock();
+                handle.write_all(&err.data).into_diagnostic()?;
+                handle.flush().into_diagnostic()?;
+            }
+            Some(exec_sandbox_event::Payload::Exit(exit)) => {
+                exit_code = exit.exit_code;
+                exit_seen = true;
+                // Process exit does not complete the RPC. Keep draining so a
+                // failing final gRPC status cannot turn partial output into
+                // a successful execution result.
+            }
+            None => {}
+        }
+    }
+
+    // Drop the raw mode guard to restore the terminal before returning.
+    drop(raw_guard);
+
+    if !stdin_reader_done && let Ok(result) = stdin_result_rx.try_recv() {
+        result.into_diagnostic()?;
+    }
+
+    // A stream that closes without an Exit event means we never observed the
+    // command's outcome. Treat it as a relay failure rather than reporting a
+    // successful (0) exit.
+    if !exit_seen {
+        return Err(miette::miette!(
+            "sandbox exec relay closed before the command reported an exit status"
+        ));
+    }
+
+    Ok(exit_code)
 }
 
 /// List sandboxes.
+#[allow(clippy::too_many_arguments)]
 pub async fn sandbox_list(
     server: &str,
-    limit: u32,
-    offset: u32,
+    page_size: i32,
+    page_token: &str,
     ids_only: bool,
     names_only: bool,
+    label_selector: Option<&str>,
+    parent: Option<&str>,
+    output: &str,
+    workspace: &str,
+    all_workspaces: bool,
     tls: &TlsOptions,
 ) -> Result<()> {
     let mut client = grpc_client(server, tls).await?;
 
     let response = client
-        .list_sandboxes(ListSandboxesRequest { limit, offset })
+        .list_sandboxes(ListSandboxesRequest {
+            page_size,
+            page_token: page_token.to_string(),
+            label_selector: label_selector.unwrap_or("").to_string(),
+            parent: parent.unwrap_or_default().to_string(),
+            workspace_scope: Some(if all_workspaces {
+                openshell_core::proto::all_workspaces_selector()
+            } else {
+                openshell_core::proto::workspace_selector(workspace)
+            }),
+        })
         .await
         .into_diagnostic()?;
 
-    let sandboxes = response.into_inner().sandboxes;
+    let response = response.into_inner();
+    if parent.is_some() {
+        ensure_parent_filter_was_applied(&response)?;
+    }
+    let next_page_token = response.next_page_token;
+    let sandboxes = response.sandboxes;
+
+    if crate::output::print_paginated_output_collection(
+        output,
+        "sandboxes",
+        &sandboxes,
+        &next_page_token,
+        sandbox_to_json,
+    )? {
+        return Ok(());
+    }
+    crate::output::print_next_page_token(&next_page_token);
+
     if sandboxes.is_empty() {
         if !ids_only && !names_only {
             println!("No sandboxes found.");
@@ -2715,14 +3547,18 @@ pub async fn sandbox_list(
 
     if ids_only {
         for sandbox in sandboxes {
-            println!("{}", sandbox.id);
+            println!("{}", sandbox.object_id());
         }
         return Ok(());
     }
 
     if names_only {
-        for sandbox in sandboxes {
-            println!("{}", sandbox.name);
+        for sandbox in &sandboxes {
+            if all_workspaces {
+                println!("{}/{}", sandbox.object_workspace(), sandbox.object_name());
+            } else {
+                println!("{}", sandbox.object_name());
+            }
         }
         return Ok(());
     }
@@ -2730,45 +3566,1193 @@ pub async fn sandbox_list(
     // Calculate column widths
     let name_width = sandboxes
         .iter()
-        .map(|s| s.name.len())
+        .map(|s| s.object_name().len())
         .max()
         .unwrap_or(4)
         .max(4);
-    let ns_width = sandboxes
-        .iter()
-        .map(|s| s.namespace.len())
-        .max()
-        .unwrap_or(9)
-        .max(9);
     let created_width = 19; // "YYYY-MM-DD HH:MM:SS"
+    let ws_width = if all_workspaces {
+        sandboxes
+            .iter()
+            .map(|s| s.object_workspace().len())
+            .max()
+            .unwrap_or(9)
+            .max(9)
+    } else {
+        0
+    };
+
+    // A PARENT column only when the page holds a child, so lists without
+    // children look as before.
+    let parent_labels = if sandboxes.iter().any(|s| s.parent.is_some()) {
+        Some(parent_column_labels(&mut client, &sandboxes).await)
+    } else {
+        None
+    };
+    let parent_cell = |sandbox: &Sandbox| -> String {
+        sandbox.parent.as_ref().map_or_else(
+            || "-".to_string(),
+            |parent| {
+                parent_labels
+                    .as_ref()
+                    .and_then(|labels| labels.get(&parent.id).cloned())
+                    .unwrap_or_else(|| parent.name.clone())
+            },
+        )
+    };
+    let parent_width = parent_labels.as_ref().map_or(0, |_| {
+        sandboxes
+            .iter()
+            .map(|s| parent_cell(s).len())
+            .max()
+            .unwrap_or(6)
+            .max(6)
+    });
 
     // Print header
+    let ws_header = if all_workspaces {
+        format!("{:<ws_width$}  ", "WORKSPACE".bold())
+    } else {
+        String::new()
+    };
+    let parent_header = if parent_labels.is_some() {
+        format!("{:<parent_width$}  ", "PARENT".bold())
+    } else {
+        String::new()
+    };
     println!(
-        "{:<name_width$}  {:<ns_width$}  {:<created_width$}  {}",
+        "{ws_header}{:<name_width$}  {parent_header}{:<created_width$}  {}",
         "NAME".bold(),
-        "NAMESPACE".bold(),
         "CREATED".bold(),
         "PHASE".bold(),
     );
 
     // Print rows
-    for sandbox in sandboxes {
-        let phase = phase_name(sandbox.phase);
-        let phase_colored = match SandboxPhase::try_from(sandbox.phase) {
-            Ok(SandboxPhase::Ready) => phase.green().to_string(),
+    for sandbox in &sandboxes {
+        let phase = phase_name(sandbox.phase());
+        let phase_colored = match SandboxPhase::try_from(sandbox.phase()) {
+            Ok(SandboxPhase::Ready | SandboxPhase::Completed) => phase.green().to_string(),
             Ok(SandboxPhase::Error) => phase.red().to_string(),
-            Ok(SandboxPhase::Provisioning) => phase.yellow().to_string(),
-            Ok(SandboxPhase::Deleting) => phase.dimmed().to_string(),
+            Ok(SandboxPhase::Stopped)
+                if sandbox
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.exit_code.is_some()) =>
+            {
+                phase.red().to_string()
+            }
+            Ok(SandboxPhase::Provisioning | SandboxPhase::Suspending) => phase.yellow().to_string(),
+            Ok(SandboxPhase::Deleting | SandboxPhase::Suspended) => phase.dimmed().to_string(),
             _ => phase.to_string(),
         };
-        let created = format_epoch_ms(sandbox.created_at_ms);
+        let created = format_epoch_ms(
+            sandbox
+                .metadata
+                .as_ref()
+                .map_or(0, |m| proto_timestamp_ms(m.created_time.as_ref())),
+        );
+        let ws_cell = if all_workspaces {
+            format!("{:<ws_width$}  ", sandbox.object_workspace())
+        } else {
+            String::new()
+        };
+        let parent_cell = if parent_labels.is_some() {
+            format!("{:<parent_width$}  ", parent_cell(sandbox))
+        } else {
+            String::new()
+        };
         println!(
-            "{:<name_width$}  {:<ns_width$}  {:<created_width$}  {}",
-            sandbox.name, sandbox.namespace, created, phase_colored,
+            "{ws_cell}{:<name_width$}  {parent_cell}{:<created_width$}  {}",
+            sandbox.object_name(),
+            created,
+            phase_colored,
         );
     }
 
     Ok(())
+}
+
+fn configuration_failure_message(sandbox: &Sandbox) -> Option<&str> {
+    sandbox
+        .status
+        .as_ref()?
+        .configuration_admission
+        .as_ref()
+        .map(|admission| admission.error.as_str())
+        .filter(|message| !message.is_empty())
+}
+
+fn sandbox_to_json(sandbox: &Sandbox) -> serde_json::Value {
+    use openshell_core::proto::ConfigurationAdmissionState;
+
+    let meta = sandbox.metadata.as_ref();
+    let labels = meta.map_or_else(|| serde_json::json!({}), |m| serde_json::json!(m.labels));
+    let annotations = meta.map_or_else(
+        || serde_json::json!({}),
+        |m| serde_json::json!(m.annotations),
+    );
+    let created_from_workload_template =
+        sandbox
+            .created_from_workload_template
+            .as_ref()
+            .map(|provenance| {
+                serde_json::json!({
+                    "name": provenance.name,
+                    "resource_version": provenance.resource_version,
+                })
+            });
+    let conditions = sandbox.status.as_ref().map_or_else(Vec::new, |status| {
+        status
+            .conditions
+            .iter()
+            .map(sandbox_condition_to_json)
+            .collect::<Vec<_>>()
+    });
+    let endpoint_statuses = sandbox.status.as_ref().map_or_else(Vec::new, |status| {
+        status
+            .endpoint_statuses
+            .iter()
+            .map(|endpoint| {
+                serde_json::json!({
+                    "endpoint_id": endpoint.endpoint_id,
+                    "host": endpoint.host,
+                    "ports": endpoint.ports,
+                    "path": endpoint.path,
+                    "last_result": endpoint_result_name(endpoint.last_result()),
+                    "last_reported_at": endpoint.last_reported_time.as_ref().map(ToString::to_string).unwrap_or_default(),
+                    "last_failure": endpoint.last_failure.as_ref().map(endpoint_failure_to_json),
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    let last_token_grant_failure = sandbox
+        .status
+        .as_ref()
+        .and_then(|status| status.last_token_grant_failure.as_deref())
+        .map(|observation| {
+            serde_json::json!({
+                "destination_host": observation.destination_host,
+                "destination_port": observation.destination_port,
+                "failure": observation.failure.as_ref().map(endpoint_failure_to_json),
+            })
+        });
+    let admission = sandbox
+        .status
+        .as_ref()
+        .and_then(|status| status.configuration_admission.as_ref())
+        .map(|admission| {
+            serde_json::json!({
+                "state": match ConfigurationAdmissionState::try_from(admission.state) {
+                    Ok(ConfigurationAdmissionState::Pending) => "pending",
+                    Ok(ConfigurationAdmissionState::Accepted) => "accepted",
+                    Ok(ConfigurationAdmissionState::Rejected) => "rejected",
+                    _ => "unknown",
+                },
+                "error": admission.error,
+                "policy_version": admission.policy_version,
+                "policy_hash": admission.policy_hash,
+                "config_revision": admission.config_revision,
+                "provider_env_revision": admission.provider_env_revision,
+            })
+        });
+    let provisioning = sandbox.status.as_ref().and_then(|status| status.provisioning.as_ref())
+        .map(|record| serde_json::json!({
+            "attempt_id": record.attempt_id,
+            "configuration_change_id": record.configuration_change_id,
+            "configuration_change_time": record.configuration_change_time.as_ref().map(ToString::to_string),
+            "first_rejection_time": record.first_rejection_time.as_ref().map(ToString::to_string),
+            "phase": if record.deadline.is_none() && record.timeout_time.is_none() {
+                "ready"
+            } else if record.preparation_deadline.is_some() && record.admission_start_time.is_none() {
+                "preparation"
+            } else {
+                "admission"
+            },
+            "preparation_deadline": record.preparation_deadline.as_ref().map(ToString::to_string),
+            "admission_start_time": record.admission_start_time.as_ref().map(ToString::to_string),
+            "deadline": record.deadline.as_ref().map(ToString::to_string),
+            "timeout_time": record.timeout_time.as_ref().map(ToString::to_string),
+            "cleanup_completed_time": record.cleanup_completed_time.as_ref().map(ToString::to_string),
+            "cleanup_error": record.cleanup_error,
+            "cleanup_retry_time": record.cleanup_retry_time.as_ref().map(ToString::to_string),
+            "driver_operation_pending": record.driver_operation_pending,
+            "driver_operation_id": record.driver_operation_id,
+        }));
+    serde_json::json!({
+        "id": sandbox.object_id(),
+        "name": sandbox.object_name(),
+        "workspace": sandbox.object_workspace(),
+        "host_key_fingerprint": sandbox.host_key_fingerprint,
+        "labels": labels,
+        "annotations": annotations,
+        "resource_version": meta.map_or(0, |m| m.resource_version),
+        "created_at": format_epoch_ms(meta.map_or(0, |m| proto_timestamp_ms(m.created_time.as_ref()))),
+        "phase": phase_name(sandbox.phase()),
+        "current_policy_version": sandbox.current_policy_version(),
+        "exit_code": sandbox.status.as_ref().and_then(|status| status.exit_code),
+        "conditions": conditions,
+        "endpoint_statuses": endpoint_statuses,
+        "last_token_grant_failure": last_token_grant_failure,
+        "configuration_admission": admission,
+        "provisioning": provisioning,
+        "created_from_workload_template": created_from_workload_template,
+        "parent": sandbox.parent.as_ref().map(|parent| serde_json::json!({
+            "name": parent.name,
+            "id": parent.id,
+        })),
+    })
+}
+
+/// The PARENT column for one parent id, given the sandbox currently holding
+/// the parent's name, or the error from looking it up. Only "not found" or a
+/// different id means the parent was deleted; any other error keeps the
+/// recorded name.
+fn parent_column_label(
+    parent: &openshell_core::proto::SandboxParent,
+    lookup: Result<Option<&str>, Code>,
+) -> String {
+    match lookup {
+        Ok(Some(id)) if id == parent.id => parent.name.clone(),
+        Ok(_) | Err(Code::NotFound) => format!("deleted ({})", parent.id),
+        Err(_) => parent.name.clone(),
+    }
+}
+
+/// Check that a list by parent was filtered. A gateway that supports child
+/// sandboxes names the parent it listed in its reply. One that predates them
+/// ignores the filter, returns the workspace's sandboxes, and names none.
+fn ensure_parent_filter_was_applied(
+    response: &openshell_core::proto::ListSandboxesResponse,
+) -> Result<()> {
+    if response.parent.is_some() {
+        return Ok(());
+    }
+    Err(miette::miette!(
+        "this gateway does not support child sandboxes: it ignored `--parent`. Upgrade the gateway, then try again"
+    ))
+}
+
+/// Check that the gateway knows about parents before a create names one. A
+/// gateway that predates child sandboxes ignores the field and would create
+/// an independent sandbox under the ordinary rules, so nothing is sent to it.
+/// A gateway that supports them also says here when the parent is missing,
+/// before anything is staged.
+async fn ensure_gateway_supports_parent(
+    client: &mut GrpcClient,
+    parent: &str,
+    workspace: &str,
+) -> Result<()> {
+    let response = client
+        .list_sandboxes(ListSandboxesRequest {
+            page_size: 1,
+            parent: parent.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
+            ..Default::default()
+        })
+        .await
+        .map_err(|status| {
+            if status.code() == Code::NotFound {
+                miette::miette!("parent sandbox '{parent}' not found")
+            } else {
+                miette::miette!("failed to look up parent sandbox '{parent}': {status}")
+            }
+        })?
+        .into_inner();
+    ensure_parent_filter_was_applied(&response)
+}
+
+/// PARENT column labels by parent id. A parent listed in the same response
+/// needs no lookup; any other is looked up once by name.
+async fn parent_column_labels(
+    client: &mut GrpcClient,
+    sandboxes: &[Sandbox],
+) -> HashMap<String, String> {
+    let mut labels = HashMap::new();
+    for sandbox in sandboxes {
+        let Some(parent) = sandbox.parent.as_ref() else {
+            continue;
+        };
+        if labels.contains_key(&parent.id) {
+            continue;
+        }
+        let label = if sandboxes.iter().any(|s| s.object_id() == parent.id) {
+            parent.name.clone()
+        } else {
+            let lookup = client
+                .get_sandbox(GetSandboxRequest {
+                    name: parent.name.clone(),
+                    workspace_scope: Some(openshell_core::proto::workspace_selector(
+                        sandbox.object_workspace(),
+                    )),
+                })
+                .await;
+            match lookup {
+                Ok(response) => {
+                    let current = response.into_inner().sandbox;
+                    parent_column_label(parent, Ok(current.as_ref().map(ObjectId::object_id)))
+                }
+                Err(status) => parent_column_label(parent, Err(status.code())),
+            }
+        };
+        labels.insert(parent.id.clone(), label);
+    }
+    labels
+}
+
+fn sandbox_condition_to_json(condition: &SandboxCondition) -> serde_json::Value {
+    let transition_time = condition
+        .transition_time
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    serde_json::json!({
+        "type": condition.r#type,
+        "status": condition.status,
+        "reason": condition.reason,
+        "message": condition.message,
+        "last_transition_time": transition_time,
+    })
+}
+
+fn sandbox_condition_display_lines(condition: &SandboxCondition) -> Vec<String> {
+    let reason = if condition.reason.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", condition.reason)
+    };
+    let message = if condition.message.is_empty() {
+        String::new()
+    } else {
+        format!(" - {}", condition.message)
+    };
+    let mut lines = vec![format!(
+        "{}: {}{reason}{message}",
+        condition.r#type, condition.status
+    )];
+    if let Some(transition_time) = &condition.transition_time {
+        lines.push(format!("Last transition: {transition_time}"));
+    }
+    lines
+}
+
+// These names are part of the CLI JSON/YAML contract, independent of the
+// generated Rust enum's Debug output and protobuf's prefixed wire names.
+fn endpoint_result_name(result: EndpointResult) -> &'static str {
+    match result {
+        EndpointResult::Unspecified => "Unspecified",
+        EndpointResult::NoObservedExchange => "NoObservedExchange",
+        EndpointResult::HttpResponseReceived => "HttpResponseReceived",
+        EndpointResult::PolicyDenied => "PolicyDenied",
+        EndpointResult::CredentialUnavailable => "CredentialUnavailable",
+        EndpointResult::TlsFailed => "TlsFailed",
+        EndpointResult::TransportFailed => "TransportFailed",
+        EndpointResult::UpstreamRejected => "UpstreamRejected",
+    }
+}
+
+fn endpoint_failure_domain_name(domain: i32) -> &'static str {
+    match openshell_core::proto::EndpointFailureDomain::try_from(domain) {
+        Ok(openshell_core::proto::EndpointFailureDomain::TokenGrant) => "token_grant",
+        Ok(openshell_core::proto::EndpointFailureDomain::Unspecified) | Err(_) => "unknown",
+    }
+}
+
+fn endpoint_failure_recovery_name(
+    action: openshell_core::proto::ProviderCredentialRefreshRecoveryAction,
+) -> &'static str {
+    match action {
+        // Structured output names every value; "-" is a table placeholder.
+        openshell_core::proto::ProviderCredentialRefreshRecoveryAction::Unspecified => {
+            "unspecified"
+        }
+        action => crate::commands::provider::provider_refresh_recovery_action_name(action),
+    }
+}
+
+fn endpoint_failure_to_json(failure: &openshell_core::proto::EndpointFailure) -> serde_json::Value {
+    serde_json::json!({
+        "domain": endpoint_failure_domain_name(failure.domain),
+        "code": failure.code,
+        "recovery_action": endpoint_failure_recovery_name(failure.recovery_action()),
+        "provider": failure.provider,
+        "credential_key": failure.credential_key,
+        "stage": failure.stage,
+        "upstream_http_status": failure.upstream_http_status,
+        "request_id": failure.request_id,
+    })
+}
+
+fn endpoint_failure_display_lines(failure: &openshell_core::proto::EndpointFailure) -> Vec<String> {
+    use openshell_core::proto::ProviderCredentialRefreshRecoveryAction as Recovery;
+    let upstream = failure
+        .upstream_http_status
+        .map(|status| format!(", upstream HTTP {status}"))
+        .unwrap_or_default();
+    let recovery = match failure.recovery_action() {
+        Recovery::Retry => "Retry later; the failure can be temporary.",
+        Recovery::Reauthorize => "Reauthorize the provider credential.",
+        Recovery::FixConfiguration => {
+            "An operator must fix the provider or identity configuration."
+        }
+        Recovery::Investigate => "An operator must investigate gateway and supervisor logs.",
+        Recovery::Unspecified => "No recovery action provided.",
+    };
+    let mut lines = vec![format!(
+        "Cause: {} ({}, stage {}{upstream})",
+        failure.code,
+        endpoint_failure_domain_name(failure.domain).replace('_', " "),
+        failure.stage,
+    )];
+    if !failure.provider.is_empty() {
+        lines.push(format!(
+            "Credential: {}/{}",
+            failure.provider, failure.credential_key
+        ));
+    }
+    lines.push(format!("Recovery: {recovery}"));
+    lines.push(format!("Request ID: {}", failure.request_id));
+    lines
+}
+
+fn token_grant_failure_display_lines(
+    observation: &openshell_core::proto::TokenGrantFailureObservation,
+) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Destination: {} (port {})",
+        observation.destination_host, observation.destination_port
+    )];
+    if let Some(failure) = observation.failure.as_ref() {
+        lines.extend(endpoint_failure_display_lines(failure));
+    }
+    lines
+}
+
+fn endpoint_status_display_lines(endpoint: &EndpointStatus) -> Vec<String> {
+    let ports = endpoint
+        .ports
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let result = match endpoint.last_result() {
+        EndpointResult::Unspecified => "No result provided.",
+        EndpointResult::NoObservedExchange => "No exchange observed.",
+        EndpointResult::HttpResponseReceived => "Server returned an HTTP response below 400.",
+        EndpointResult::PolicyDenied => "Blocked by OpenShell policy.",
+        EndpointResult::CredentialUnavailable => {
+            "Required OpenShell-managed credential was unavailable."
+        }
+        EndpointResult::TlsFailed => "TLS connection failed.",
+        EndpointResult::TransportFailed => "Connection failed before an HTTP response arrived.",
+        EndpointResult::UpstreamRejected => "Server rejected the request (HTTP 400 or higher).",
+    };
+    // The gateway supplies acceptance time, which can follow the actual
+    // exchange. An absent timestamp means there is no accepted observation.
+    let reported_at = endpoint
+        .last_reported_time
+        .as_ref()
+        .map_or_else(|| "no report yet".to_string(), ToString::to_string);
+    let mut lines = vec![
+        format!(
+            "{} (ports: {ports}; path: {})",
+            endpoint.host, endpoint.path
+        ),
+        format!("Last result: {result}"),
+    ];
+    if let Some(failure) = endpoint.last_failure.as_ref() {
+        lines.extend(endpoint_failure_display_lines(failure));
+    }
+    lines.push(format!("Reported at (gateway acceptance): {reported_at}"));
+    lines
+}
+
+fn restart_policy_name(policy: i32) -> &'static str {
+    match SandboxRestartPolicy::try_from(policy) {
+        Ok(SandboxRestartPolicy::OnFailure) => "on-failure",
+        Ok(SandboxRestartPolicy::Always) => "always",
+        Ok(SandboxRestartPolicy::Unspecified | SandboxRestartPolicy::Never) | Err(_) => "never",
+    }
+}
+
+fn sandbox_detail_to_json(
+    sandbox: &Sandbox,
+    config: &GetSandboxConfigResponse,
+) -> Result<serde_json::Value> {
+    let mut value = sandbox_to_json(sandbox);
+    let obj = value
+        .as_object_mut()
+        .expect("sandbox_to_json returns object");
+
+    let restart_policy = sandbox
+        .spec
+        .as_ref()
+        .map_or("never", |spec| restart_policy_name(spec.restart_policy));
+    obj.insert("restart_policy".into(), serde_json::json!(restart_policy));
+    if let Some(status) = sandbox.status.as_ref() {
+        obj.insert(
+            "main_process_instance_id".into(),
+            serde_json::json!(status.main_process_instance_id),
+        );
+        obj.insert("exit_code".into(), serde_json::json!(status.exit_code));
+        obj.insert(
+            "restart_count".into(),
+            serde_json::json!(status.restart_count),
+        );
+        obj.insert(
+            "next_restart_at_ms".into(),
+            serde_json::json!(proto_timestamp_ms(status.next_restart_time.as_ref())),
+        );
+        obj.insert(
+            "main_process_started_at_ms".into(),
+            serde_json::json!(proto_timestamp_ms(
+                status.main_process_started_time.as_ref()
+            )),
+        );
+    }
+
+    let policy_source = if config.policy_source == PolicySource::Global as i32 {
+        "global"
+    } else {
+        "sandbox"
+    };
+    obj.insert("policy_source".into(), serde_json::json!(policy_source));
+
+    let policy_from_global = config.policy_source == PolicySource::Global as i32;
+    let revision = if policy_from_global {
+        if config.global_policy_version > 0 {
+            Some(config.global_policy_version)
+        } else if config.version > 0 {
+            Some(config.version)
+        } else {
+            None
+        }
+    } else if config.version > 0 {
+        Some(config.version)
+    } else {
+        None
+    };
+    obj.insert("revision".into(), serde_json::json!(revision));
+
+    let policy_json = match config.policy.as_ref() {
+        Some(p) => openshell_policy::sandbox_policy_to_json_value(p)
+            .wrap_err("failed to convert policy to JSON")?,
+        None => serde_json::Value::Null,
+    };
+    obj.insert("policy".into(), policy_json);
+
+    Ok(value)
+}
+
+#[allow(clippy::too_many_arguments, clippy::implicit_hasher)]
+pub async fn sandbox_template_create(
+    server: &str,
+    name: &str,
+    image: Option<&str>,
+    cpu: Option<&str>,
+    memory: Option<&str>,
+    gpu_requirements: Option<GpuResourceRequirements>,
+    driver_config_json: Option<&str>,
+    ready_within: Option<&str>,
+    max_burst: Option<u32>,
+    labels: HashMap<String, String>,
+    annotations: HashMap<String, String>,
+    environment: HashMap<String, String>,
+    output: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+    suppress_credential_warnings: bool,
+) -> Result<()> {
+    let resources = if cpu.is_some() || memory.is_some() || gpu_requirements.is_some() {
+        Some(SandboxResources {
+            cpu: cpu
+                .map(validate_cpu_quantity)
+                .transpose()?
+                .unwrap_or_default(),
+            memory: memory
+                .map(validate_memory_quantity)
+                .transpose()?
+                .unwrap_or_default(),
+            gpu: gpu_requirements,
+        })
+    } else {
+        None
+    };
+    let driver_config = driver_config_json
+        .map(parse_driver_config_json)
+        .transpose()?;
+    let desired_service_level = build_template_service_level(ready_within, max_burst)?;
+
+    let mut client = grpc_client(server, tls).await?;
+    let profile_catalog = fetch_provider_profile_catalog(&mut client, workspace)
+        .await
+        .unwrap_or_default();
+    warn_credential_env_vars(&environment, &profile_catalog, suppress_credential_warnings);
+    let response = client
+        .create_sandbox_template(CreateSandboxTemplateRequest {
+            request_id: String::new(),
+            template: Some(SandboxWorkloadTemplate {
+                metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                    id: String::new(),
+                    name: name.to_string(),
+                    created_time: openshell_core::time::timestamp_from_millis(0).ok(),
+                    labels,
+                    resource_version: 0,
+                    annotations,
+                    workspace: workspace.to_string(),
+                    deletion_time: None,
+                }),
+                spec: Some(SandboxWorkloadTemplateSpec {
+                    workload: Some(SandboxWorkloadConfig {
+                        image: image.unwrap_or_default().to_string(),
+                        environment,
+                        resources,
+                    }),
+                    driver_config,
+                    desired_service_level,
+                }),
+            }),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+        })
+        .await
+        .into_diagnostic()?;
+
+    let template = response
+        .into_inner()
+        .template
+        .ok_or_else(|| miette!("sandbox template missing from response"))?;
+    if crate::output::print_output_single(output, &template, sandbox_template_to_json)? {
+        return Ok(());
+    }
+    println!(
+        "{} Created sandbox template {}",
+        "✓".green().bold(),
+        template.object_name().bold()
+    );
+    Ok(())
+}
+
+fn build_template_service_level(
+    ready_within: Option<&str>,
+    max_burst: Option<u32>,
+) -> Result<Option<SandboxServiceLevel>> {
+    if ready_within.is_none() && max_burst.is_none() {
+        return Ok(None);
+    }
+    let ready_within = ready_within
+        .map(parse_duration_to_ms)
+        .transpose()?
+        .map(|ms| {
+            if ms <= 0 {
+                Err(miette!("--ready-within must be greater than zero"))
+            } else {
+                Ok(duration_ms_to_proto(ms))
+            }
+        })
+        .transpose()?;
+    Ok(Some(SandboxServiceLevel {
+        startup: Some(SandboxStartup {
+            ready_within,
+            max_burst: max_burst.unwrap_or_default(),
+        }),
+    }))
+}
+
+fn duration_ms_to_proto(ms: i64) -> prost_types::Duration {
+    prost_types::Duration {
+        seconds: ms / 1_000,
+        nanos: i32::try_from((ms % 1_000) * 1_000_000)
+            .expect("duration millisecond remainder fits in protobuf nanos"),
+    }
+}
+
+pub async fn sandbox_template_get(
+    server: &str,
+    name: &str,
+    output: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let mut client = grpc_client(server, tls).await?;
+    let response = client
+        .get_sandbox_template(GetSandboxTemplateRequest {
+            name: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+        })
+        .await
+        .into_diagnostic()?;
+    let template = response
+        .into_inner()
+        .template
+        .ok_or_else(|| miette!("sandbox template missing from response"))?;
+
+    if crate::output::print_output_single(output, &template, sandbox_template_to_json)? {
+        return Ok(());
+    }
+
+    print_sandbox_template_detail(&template);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn sandbox_template_list(
+    server: &str,
+    page_size: i32,
+    page_token: &str,
+    label_selector: Option<&str>,
+    names_only: bool,
+    output: &str,
+    workspace: &str,
+    all_workspaces: bool,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let mut client = grpc_client(server, tls).await?;
+    let response = client
+        .list_sandbox_templates(ListSandboxTemplatesRequest {
+            page_size,
+            page_token: page_token.to_string(),
+            workspace_scope: Some(if all_workspaces {
+                openshell_core::proto::all_workspaces_selector()
+            } else {
+                openshell_core::proto::workspace_selector(workspace)
+            }),
+            label_selector: label_selector.unwrap_or_default().to_string(),
+        })
+        .await
+        .into_diagnostic()?;
+    let response = response.into_inner();
+    let next_page_token = response.next_page_token;
+    let templates = response.templates;
+
+    if crate::output::print_paginated_output_collection(
+        output,
+        "templates",
+        &templates,
+        &next_page_token,
+        sandbox_template_to_json,
+    )? {
+        return Ok(());
+    }
+    crate::output::print_next_page_token(&next_page_token);
+
+    if templates.is_empty() {
+        if !names_only {
+            println!("No sandbox templates found.");
+        }
+        return Ok(());
+    }
+
+    if names_only {
+        for template in &templates {
+            if all_workspaces {
+                println!("{}/{}", template.object_workspace(), template.object_name());
+            } else {
+                println!("{}", template.object_name());
+            }
+        }
+        return Ok(());
+    }
+
+    print_sandbox_template_table(&templates, all_workspaces);
+    Ok(())
+}
+
+pub(crate) fn deletion_completed(outcome: i32) -> Result<bool> {
+    use openshell_core::proto::DeletionOutcome;
+    match DeletionOutcome::try_from(outcome) {
+        Ok(DeletionOutcome::Completed) => Ok(true),
+        Ok(DeletionOutcome::AlreadyAbsent) => Ok(false),
+        _ => Err(miette!(
+            "gateway returned an unsupported deletion outcome: {outcome}"
+        )),
+    }
+}
+
+pub async fn sandbox_template_delete(
+    server: &str,
+    names: &[String],
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let mut client = grpc_client(server, tls).await?;
+    for name in names {
+        let response = client
+            .delete_sandbox_template(DeleteSandboxTemplateRequest {
+                request_id: String::new(),
+                allow_missing: true,
+                name: name.clone(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    workspace.to_string(),
+                )),
+            })
+            .await
+            .into_diagnostic()?;
+        if deletion_completed(response.into_inner().outcome)? {
+            println!("{} Deleted sandbox template {name}", "✓".green().bold());
+        } else {
+            println!("Sandbox template {name} not found.");
+        }
+    }
+    Ok(())
+}
+
+fn sandbox_template_to_json(template: &SandboxWorkloadTemplate) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".to_string(), serde_json::json!(template.object_id()));
+    obj.insert(
+        "name".to_string(),
+        serde_json::json!(template.object_name()),
+    );
+    obj.insert(
+        "workspace".to_string(),
+        serde_json::json!(template.object_workspace()),
+    );
+
+    if let Some(metadata) = &template.metadata {
+        if metadata.resource_version != 0 {
+            obj.insert(
+                "resource_version".to_string(),
+                serde_json::json!(metadata.resource_version),
+            );
+        }
+        if metadata.created_time.is_some() {
+            obj.insert(
+                "created_at".to_string(),
+                serde_json::json!(format_epoch_ms(proto_timestamp_ms(
+                    metadata.created_time.as_ref()
+                ))),
+            );
+        }
+        if !metadata.labels.is_empty() {
+            obj.insert("labels".to_string(), serde_json::json!(metadata.labels));
+        }
+        if !metadata.annotations.is_empty() {
+            obj.insert(
+                "annotations".to_string(),
+                serde_json::json!(metadata.annotations),
+            );
+        }
+    }
+
+    if let Some(spec) = &template.spec {
+        if let Some(workload) = &spec.workload {
+            obj.insert("image".to_string(), serde_json::json!(workload.image));
+            if !workload.environment.is_empty() {
+                obj.insert(
+                    "environment".to_string(),
+                    serde_json::json!(workload.environment),
+                );
+            }
+            if let Some(resources) = &workload.resources {
+                let mut resources_json = serde_json::Map::new();
+                if !resources.cpu.is_empty() {
+                    resources_json.insert("cpu".to_string(), serde_json::json!(resources.cpu));
+                }
+                if !resources.memory.is_empty() {
+                    resources_json
+                        .insert("memory".to_string(), serde_json::json!(resources.memory));
+                }
+                if let Some(gpu) = &resources.gpu {
+                    let value = gpu
+                        .count
+                        .map_or_else(|| serde_json::json!("default"), serde_json::Value::from);
+                    resources_json.insert("gpu".to_string(), value);
+                }
+                if !resources_json.is_empty() {
+                    obj.insert(
+                        "resources".to_string(),
+                        serde_json::Value::Object(resources_json),
+                    );
+                }
+            }
+        }
+        if let Some(driver_config) = &spec.driver_config {
+            obj.insert(
+                "driver_config".to_string(),
+                openshell_core::proto_struct::struct_to_json_value(driver_config),
+            );
+        }
+        if let Some(service_level) = &spec.desired_service_level
+            && let Some(startup) = &service_level.startup
+        {
+            let mut startup_json = serde_json::Map::new();
+            if let Some(ready_within) = &startup.ready_within {
+                startup_json.insert(
+                    "ready_within_ms".to_string(),
+                    serde_json::json!(duration_to_ms(ready_within)),
+                );
+            }
+            if startup.max_burst != 0 {
+                startup_json.insert(
+                    "max_burst".to_string(),
+                    serde_json::json!(startup.max_burst),
+                );
+            }
+            if !startup_json.is_empty() {
+                obj.insert(
+                    "startup".to_string(),
+                    serde_json::Value::Object(startup_json),
+                );
+            }
+        }
+    }
+
+    serde_json::Value::Object(obj)
+}
+
+fn print_sandbox_template_detail(template: &SandboxWorkloadTemplate) {
+    println!("{}", "Sandbox template:".cyan().bold());
+    println!();
+    println!("  {} {}", "Name:".dimmed(), template.object_name());
+    println!(
+        "  {} {}",
+        "Workspace:".dimmed(),
+        template.object_workspace()
+    );
+    if let Some(metadata) = &template.metadata {
+        println!("  {} {}", "Id:".dimmed(), metadata.id);
+        println!(
+            "  {} {}",
+            "Resource version:".dimmed(),
+            metadata.resource_version
+        );
+        if metadata.created_time.is_some() {
+            println!(
+                "  {} {}",
+                "Created:".dimmed(),
+                format_epoch_ms(proto_timestamp_ms(metadata.created_time.as_ref()))
+            );
+        }
+        let labels = labels_display(&metadata.labels);
+        println!(
+            "  {} {}",
+            "Labels:".dimmed(),
+            non_empty_or(&labels, "<none>")
+        );
+    }
+    if let Some(spec) = &template.spec
+        && let Some(workload) = &spec.workload
+    {
+        println!(
+            "  {} {}",
+            "Image:".dimmed(),
+            non_empty_or(&workload.image, "<default>")
+        );
+        println!(
+            "  {} {}",
+            "Environment:".dimmed(),
+            workload.environment.len()
+        );
+        if let Some(resources) = &workload.resources {
+            println!(
+                "  {} {}",
+                "CPU:".dimmed(),
+                non_empty_or(&resources.cpu, "<default>")
+            );
+            println!(
+                "  {} {}",
+                "Memory:".dimmed(),
+                non_empty_or(&resources.memory, "<default>")
+            );
+            println!(
+                "  {} {}",
+                "GPU:".dimmed(),
+                template_resources_gpu_display(resources).unwrap_or_else(|| "<none>".to_string())
+            );
+        }
+    }
+    if let Some(startup) = template_startup(template) {
+        println!(
+            "  {} {}",
+            "Ready within:".dimmed(),
+            startup
+                .ready_within
+                .as_ref()
+                .map_or_else(|| "<default>".to_string(), duration_display)
+        );
+        println!(
+            "  {} {}",
+            "Max burst:".dimmed(),
+            if startup.max_burst == 0 {
+                "<default>".to_string()
+            } else {
+                startup.max_burst.to_string()
+            }
+        );
+    }
+}
+
+fn print_sandbox_template_table(templates: &[SandboxWorkloadTemplate], show_workspace: bool) {
+    let name_width = templates
+        .iter()
+        .map(|template| template.object_name().len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    let workspace_width = if show_workspace {
+        templates
+            .iter()
+            .map(|template| template.object_workspace().len())
+            .max()
+            .unwrap_or(9)
+            .max(9)
+    } else {
+        0
+    };
+    let image_width = templates
+        .iter()
+        .map(|template| template_image(template).len())
+        .max()
+        .unwrap_or(5)
+        .clamp(5, 48);
+
+    if show_workspace {
+        println!(
+            "{:<workspace_width$}  {:<name_width$}  {:<image_width$}  {:<10}  {:<10}  {:<5}  {:<12}  {:<5}  {}",
+            "WORKSPACE".bold(),
+            "NAME".bold(),
+            "IMAGE".bold(),
+            "CPU".bold(),
+            "MEMORY".bold(),
+            "GPU".bold(),
+            "READY".bold(),
+            "BURST".bold(),
+            "LABELS".bold(),
+        );
+    } else {
+        println!(
+            "{:<name_width$}  {:<image_width$}  {:<10}  {:<10}  {:<5}  {:<12}  {:<5}  {}",
+            "NAME".bold(),
+            "IMAGE".bold(),
+            "CPU".bold(),
+            "MEMORY".bold(),
+            "GPU".bold(),
+            "READY".bold(),
+            "BURST".bold(),
+            "LABELS".bold(),
+        );
+    }
+
+    for template in templates {
+        let resources = template_resources(template);
+        let cpu = resources
+            .map(|resources| resources.cpu.as_str())
+            .filter(|cpu| !cpu.is_empty())
+            .unwrap_or("-");
+        let memory = resources
+            .map(|resources| resources.memory.as_str())
+            .filter(|memory| !memory.is_empty())
+            .unwrap_or("-");
+        let gpu = resources
+            .and_then(template_resources_gpu_display)
+            .unwrap_or_else(|| "-".to_string());
+        let image = truncate_status_field(&template_image(template), image_width);
+        let startup = template_startup(template);
+        let ready = startup
+            .and_then(|startup| startup.ready_within.as_ref())
+            .map_or_else(|| "-".to_string(), duration_display);
+        let burst = startup
+            .map(|startup| startup.max_burst)
+            .filter(|burst| *burst != 0)
+            .map_or_else(|| "-".to_string(), |burst| burst.to_string());
+        let labels = template
+            .metadata
+            .as_ref()
+            .map_or_else(String::new, |metadata| labels_display(&metadata.labels));
+
+        if show_workspace {
+            println!(
+                "{:<workspace_width$}  {:<name_width$}  {:<image_width$}  {:<10}  {:<10}  {:<5}  {:<12}  {:<5}  {}",
+                template.object_workspace(),
+                template.object_name(),
+                image,
+                cpu,
+                memory,
+                gpu,
+                ready,
+                burst,
+                labels,
+            );
+        } else {
+            println!(
+                "{:<name_width$}  {:<image_width$}  {:<10}  {:<10}  {:<5}  {:<12}  {:<5}  {}",
+                template.object_name(),
+                image,
+                cpu,
+                memory,
+                gpu,
+                ready,
+                burst,
+                labels,
+            );
+        }
+    }
+}
+
+fn template_image(template: &SandboxWorkloadTemplate) -> String {
+    template
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.workload.as_ref())
+        .map_or_else(
+            || "<default>".to_string(),
+            |workload| non_empty_or(&workload.image, "<default>").to_string(),
+        )
+}
+
+fn template_resources(template: &SandboxWorkloadTemplate) -> Option<&SandboxResources> {
+    template
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.workload.as_ref())
+        .and_then(|workload| workload.resources.as_ref())
+}
+
+fn template_resources_gpu_display(resources: &SandboxResources) -> Option<String> {
+    if let Some(gpu) = &resources.gpu {
+        return Some(
+            gpu.count
+                .map_or_else(|| "default".to_string(), |count| count.to_string()),
+        );
+    }
+    None
+}
+
+fn template_startup(template: &SandboxWorkloadTemplate) -> Option<&SandboxStartup> {
+    template
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.desired_service_level.as_ref())
+        .and_then(|service_level| service_level.startup.as_ref())
+}
+
+fn duration_to_ms(duration: &prost_types::Duration) -> i64 {
+    duration.seconds.saturating_mul(1_000) + i64::from(duration.nanos / 1_000_000)
+}
+
+fn duration_display(duration: &prost_types::Duration) -> String {
+    let total_ms = duration_to_ms(duration);
+    if total_ms % 3_600_000 == 0 {
+        format!("{}h", total_ms / 3_600_000)
+    } else if total_ms % 60_000 == 0 {
+        format!("{}m", total_ms / 60_000)
+    } else if total_ms % 1_000 == 0 {
+        format!("{}s", total_ms / 1_000)
+    } else {
+        format!("{total_ms}ms")
+    }
+}
+
+fn labels_display(labels: &HashMap<String, String>) -> String {
+    let mut pairs = labels
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>();
+    pairs.sort();
+    pairs.join(", ")
 }
 
 /// Delete a sandbox by name, or all sandboxes when `all` is true.
@@ -2776,32 +4760,60 @@ pub async fn sandbox_delete(
     server: &str,
     names: &[String],
     all: bool,
+    workspace: &str,
     tls: &TlsOptions,
+    gateway: &str,
 ) -> Result<()> {
     let mut client = grpc_client(server, tls).await?;
 
+    // Roots that had a child in the `--all` listing. Their children are
+    // deleted first, and the gateway refuses a root until those deletes finish.
+    let mut roots_with_children = HashSet::new();
     let names_to_delete: Vec<String> = if all {
-        // Fetch all sandboxes (use a large page size).
-        let response = client
-            .list_sandboxes(ListSandboxesRequest {
-                limit: 1000,
-                offset: 0,
-            })
-            .await
-            .into_diagnostic()?;
-        let sandboxes = response.into_inner().sandboxes;
+        let mut page_token = String::new();
+        let mut sandboxes = Vec::new();
+        loop {
+            let response = client
+                .list_sandboxes(ListSandboxesRequest {
+                    page_size: 1000,
+                    page_token,
+                    label_selector: String::new(),
+                    parent: String::new(),
+                    workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
+                })
+                .await
+                .into_diagnostic()?
+                .into_inner();
+            sandboxes.extend(response.sandboxes);
+            if response.next_page_token.is_empty() {
+                break;
+            }
+            page_token = response.next_page_token;
+        }
         if sandboxes.is_empty() {
             println!("No sandboxes to delete.");
             return Ok(());
         }
-        sandboxes.into_iter().map(|s| s.name).collect()
+        // A root cannot be deleted while it has children.
+        sandboxes.sort_by_key(|sandbox| sandbox.parent.is_none());
+        roots_with_children.extend(
+            sandboxes
+                .iter()
+                .filter_map(|sandbox| sandbox.parent.as_ref())
+                .map(|parent| parent.name.clone()),
+        );
+        sandboxes
+            .into_iter()
+            .map(|s| s.object_name().to_string())
+            .collect()
     } else {
         names.to_vec()
     };
 
+    let mut failures = Vec::new();
     for name in &names_to_delete {
         // Stop any background port forwards for this sandbox before deleting.
-        if let Ok(stopped) = stop_forwards_for_sandbox(name) {
+        if let Ok(stopped) = stop_forwards_for_sandbox(workspace, name) {
             for port in stopped {
                 eprintln!(
                     "{} Stopped forward of port {port} for sandbox {name}",
@@ -2810,835 +4822,1164 @@ pub async fn sandbox_delete(
             }
         }
 
-        let response = client
-            .delete_sandbox(DeleteSandboxRequest { name: name.clone() })
-            .await
-            .into_diagnostic()?;
-
-        let deleted = response.into_inner().deleted;
-        if deleted {
-            println!("{} Deleted sandbox {name}", "✓".green().bold());
-        } else {
-            println!("{} Sandbox {name} not found", "!".yellow());
+        if roots_with_children.contains(name) {
+            wait_for_child_deletes(&mut client, workspace, name).await;
         }
-    }
-
-    Ok(())
-}
-
-/// Return the provider type inferred from the trailing command, if any.
-fn inferred_provider_type(command: &[String]) -> Option<String> {
-    detect_provider_from_command(command).map(str::to_string)
-}
-
-/// Ensure all required providers exist.
-///
-/// `explicit_names` are provider **names** supplied via `--provider`. They are
-/// passed through directly; the server validates they exist at sandbox creation.
-///
-/// `inferred_types` are provider **types** inferred from the trailing command
-/// (e.g. `claude` → type `"claude"`). These are resolved to provider names via
-/// a type→name lookup, and missing types may be auto-created interactively.
-///
-/// Returns a deduplicated list of provider **names** suitable for
-/// `SandboxSpec.providers`.
-pub async fn ensure_required_providers(
-    client: &mut crate::tls::GrpcClient,
-    explicit_names: &[String],
-    inferred_types: &[String],
-    auto_providers_override: Option<bool>,
-) -> Result<Vec<String>> {
-    if explicit_names.is_empty() && inferred_types.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut configured_names: Vec<String> = Vec::new();
-    let mut seen_names: HashSet<String> = HashSet::new();
-
-    // ── Fetch all existing providers ─────────────────────────────────────
-    // Build both a name set (for explicit --provider lookups) and a
-    // type-to-name map (for inferred provider resolution).
-    let mut known_names: HashSet<String> = HashSet::new();
-    let mut type_to_name: HashMap<String, String> = HashMap::new();
-    {
-        let mut offset = 0_u32;
-        let limit = 100_u32;
-        loop {
-            let response = client
-                .list_providers(ListProvidersRequest { limit, offset })
-                .await
-                .into_diagnostic()?;
-            let providers = response.into_inner().providers;
-            for provider in &providers {
-                known_names.insert(provider.name.clone());
-                if !provider.r#type.is_empty() {
-                    let type_lower = provider.r#type.to_ascii_lowercase();
-                    type_to_name
-                        .entry(type_lower)
-                        .or_insert_with(|| provider.name.clone());
-                }
-            }
-            if providers.len() < limit as usize {
-                break;
-            }
-            offset = offset.saturating_add(limit);
-        }
-    }
-
-    // ── Explicit provider names ──────────────────────────────────────────
-    // If the name exists on the server, use it directly. Otherwise, if the
-    // name matches a known provider type, auto-create a provider of that
-    // type with the requested name.
-    for name in explicit_names {
-        if known_names.contains(name) {
-            if seen_names.insert(name.clone()) {
-                configured_names.push(name.clone());
-            }
-        } else if let Some(provider_type) = normalize_provider_type(name) {
-            auto_create_provider(
-                client,
-                provider_type,
-                Some(name),
-                auto_providers_override,
-                &mut seen_names,
-                &mut configured_names,
-            )
-            .await?;
-            // Record the type mapping so the inferred-types pass below
-            // doesn't attempt to create a duplicate provider.
-            type_to_name
-                .entry(provider_type.to_ascii_lowercase())
-                .or_insert_with(|| name.clone());
-        } else {
-            return Err(miette::miette!(
-                "provider '{name}' not found and '{name}' is not a recognized provider type. \
-                 Create it first with `openshell provider create --type <type> --name {name}`"
-            ));
-        }
-    }
-
-    // ── Resolve inferred provider types ──────────────────────────────────
-    if !inferred_types.is_empty() {
-        // Collect resolved names for types that already have a provider.
-        for t in inferred_types {
-            if let Some(name) = type_to_name.get(&t.to_ascii_lowercase())
-                && seen_names.insert(name.clone())
-            {
-                configured_names.push(name.clone());
-            }
-        }
-
-        let missing = inferred_types
-            .iter()
-            .filter(|t| !type_to_name.contains_key(&t.to_ascii_lowercase()))
-            .cloned()
-            .collect::<Vec<_>>();
-
-        for provider_type in missing {
-            auto_create_provider(
-                client,
-                &provider_type,
-                None,
-                auto_providers_override,
-                &mut seen_names,
-                &mut configured_names,
-            )
-            .await?;
-        }
-    }
-
-    Ok(configured_names)
-}
-
-/// Prompt for (or auto-confirm) creation of a provider from local credentials.
-///
-/// When `preferred_name` is `Some`, the provider is created with that exact
-/// name (used for explicit `--provider <name>` values). When `None`, the name
-/// defaults to the type and retries with suffixes on conflict (used for
-/// inferred provider types).
-async fn auto_create_provider(
-    client: &mut crate::tls::GrpcClient,
-    provider_type: &str,
-    preferred_name: Option<&str>,
-    auto_providers_override: Option<bool>,
-    seen_names: &mut HashSet<String>,
-    configured_names: &mut Vec<String>,
-) -> Result<()> {
-    eprintln!("Missing provider: {provider_type}");
-
-    // --no-auto-providers: skip silently.
-    if auto_providers_override == Some(false) {
-        eprintln!(
-            "{} Skipping provider '{provider_type}' (--no-auto-providers)",
-            "!".yellow(),
-        );
-        eprintln!();
-        return Ok(());
-    }
-
-    // No override and non-interactive: error.
-    if auto_providers_override.is_none() && !std::io::stdin().is_terminal() {
-        return Err(miette::miette!(
-            "missing required provider '{provider_type}'. Create it first with \
-             `openshell provider create --type {provider_type} --name {provider_type} --from-existing`, \
-             pass --auto-providers to auto-create, or set it up manually from inside the sandbox"
-        ));
-    }
-
-    // --auto-providers: auto-confirm; otherwise prompt.
-    let should_create = if auto_providers_override == Some(true) {
-        true
-    } else {
-        Confirm::new()
-            .with_prompt("Create from local credentials?")
-            .default(true)
-            .interact()
-            .into_diagnostic()?
-    };
-
-    if !should_create {
-        eprintln!("{} Skipping provider '{provider_type}'", "!".yellow());
-        eprintln!();
-        return Ok(());
-    }
-
-    let registry = ProviderRegistry::new();
-    let discovered = registry
-        .discover_existing(provider_type)
-        .map_err(|err| miette::miette!("failed to discover provider '{provider_type}': {err}"))?;
-    let Some(discovered) = discovered else {
-        eprintln!(
-            "{} No existing local credentials/config found for '{}'. You can configure it from inside the sandbox.",
-            "!".yellow(),
-            provider_type
-        );
-        eprintln!();
-        return Ok(());
-    };
-
-    if let Some(exact_name) = preferred_name {
-        // Explicit name: create with exactly that name, no retries.
-        let request = CreateProviderRequest {
-            provider: Some(Provider {
-                id: String::new(),
-                name: exact_name.to_string(),
-                r#type: provider_type.to_string(),
-                credentials: discovered.credentials.clone(),
-                config: discovered.config.clone(),
-            }),
-        };
-
-        let response = client.create_provider(request).await.map_err(|status| {
-            miette::miette!("failed to create provider '{exact_name}': {status}")
-        })?;
-        let provider = response
-            .into_inner()
-            .provider
-            .ok_or_else(|| miette::miette!("provider missing from response"))?;
-        eprintln!(
-            "{} Created provider {} ({}) from existing local state",
-            "✓".green().bold(),
-            provider.name,
-            provider.r#type
-        );
-        if seen_names.insert(provider.name.clone()) {
-            configured_names.push(provider.name);
-        }
-    } else {
-        // Inferred type: try type as name, then suffixed variants.
-        let mut created = false;
-        for attempt in 0..5 {
-            let name = if attempt == 0 {
-                provider_type.to_string()
-            } else {
-                format!("{provider_type}-{attempt}")
-            };
-
-            let request = CreateProviderRequest {
-                provider: Some(Provider {
-                    id: String::new(),
-                    name: name.clone(),
-                    r#type: provider_type.to_string(),
-                    credentials: discovered.credentials.clone(),
-                    config: discovered.config.clone(),
-                }),
-            };
-
-            match client.create_provider(request).await {
-                Ok(response) => {
-                    let provider = response
-                        .into_inner()
-                        .provider
-                        .ok_or_else(|| miette::miette!("provider missing from response"))?;
-                    eprintln!(
-                        "{} Created provider {} ({}) from existing local state",
-                        "✓".green().bold(),
-                        provider.name,
-                        provider.r#type
-                    );
-                    if seen_names.insert(provider.name.clone()) {
-                        configured_names.push(provider.name);
-                    }
-                    created = true;
-                    break;
-                }
-                Err(status) if status.code() == Code::AlreadyExists => {}
-                Err(status) => {
-                    return Err(miette::miette!(
-                        "failed to create provider for type '{provider_type}': {status}"
-                    ));
-                }
-            }
-        }
-
-        if !created {
-            return Err(miette::miette!(
-                "failed to create provider for type '{provider_type}' after name retries"
-            ));
-        }
-    }
-
-    eprintln!();
-    Ok(())
-}
-
-fn parse_key_value_pairs(items: &[String], flag: &str) -> Result<HashMap<String, String>> {
-    let mut map = HashMap::new();
-
-    for item in items {
-        let Some((key, value)) = item.split_once('=') else {
-            return Err(miette::miette!("{flag} expects KEY=VALUE, got '{item}'"));
-        };
-
-        let key = key.trim();
-        if key.is_empty() {
-            return Err(miette::miette!("{flag} key cannot be empty"));
-        }
-
-        map.insert(key.to_string(), value.to_string());
-    }
-
-    Ok(map)
-}
-
-fn parse_credential_pairs(items: &[String]) -> Result<HashMap<String, String>> {
-    let mut map = HashMap::new();
-
-    for item in items {
-        if let Some((key, value)) = item.split_once('=') {
-            let key = key.trim();
-            if key.is_empty() {
-                return Err(miette::miette!("--credential key cannot be empty"));
-            }
-            map.insert(key.to_string(), value.to_string());
-            continue;
-        }
-
-        let key = item.trim();
-        if key.is_empty() {
-            return Err(miette::miette!("--credential key cannot be empty"));
-        }
-
-        let value = std::env::var(key).map_err(|_| {
-            miette::miette!(
-                "--credential {key} requires local env var '{key}' to be set to a non-empty value"
-            )
-        })?;
-
-        if value.trim().is_empty() {
-            return Err(miette::miette!(
-                "--credential {key} requires local env var '{key}' to be set to a non-empty value"
-            ));
-        }
-
-        map.insert(key.to_string(), value);
-    }
-
-    Ok(map)
-}
-
-pub async fn provider_create(
-    server: &str,
-    name: &str,
-    provider_type: &str,
-    from_existing: bool,
-    credentials: &[String],
-    config: &[String],
-    tls: &TlsOptions,
-) -> Result<()> {
-    if from_existing && !credentials.is_empty() {
-        return Err(miette::miette!(
-            "--from-existing cannot be combined with --credential"
-        ));
-    }
-
-    let mut client = grpc_client(server, tls).await?;
-
-    let provider_type = normalize_provider_type(provider_type)
-        .ok_or_else(|| miette::miette!("unsupported provider type: {provider_type}"))?
-        .to_string();
-
-    let mut credential_map = parse_credential_pairs(credentials)?;
-    let mut config_map = parse_key_value_pairs(config, "--config")?;
-
-    if from_existing {
-        let registry = ProviderRegistry::new();
-        let discovered = registry
-            .discover_existing(&provider_type)
-            .map_err(|err| miette::miette!("failed to discover existing provider data: {err}"))?;
-        let Some(discovered) = discovered else {
-            return Err(miette::miette!(
-                "no existing local credentials/config found for provider type '{provider_type}'"
-            ));
-        };
-
-        for (key, value) in discovered.credentials {
-            credential_map.entry(key).or_insert(value);
-        }
-        for (key, value) in discovered.config {
-            config_map.entry(key).or_insert(value);
-        }
-    }
-
-    if credential_map.is_empty() {
-        return Err(miette::miette!(
-            "no credentials resolved for provider type '{provider_type}'. \
-             Use --credential KEY[=VALUE] or --from-existing with the appropriate env vars set."
-        ));
-    }
-
-    let response = client
-        .create_provider(CreateProviderRequest {
-            provider: Some(Provider {
-                id: String::new(),
-                name: name.to_string(),
-                r#type: provider_type,
-                credentials: credential_map,
-                config: config_map,
-            }),
-        })
-        .await
-        .into_diagnostic()?;
-
-    let provider = response
-        .into_inner()
-        .provider
-        .ok_or_else(|| miette::miette!("provider missing from response"))?;
-
-    println!("{} Created provider {}", "✓".green().bold(), provider.name);
-    Ok(())
-}
-
-pub async fn provider_get(server: &str, name: &str, tls: &TlsOptions) -> Result<()> {
-    let mut client = grpc_client(server, tls).await?;
-    let response = client
-        .get_provider(GetProviderRequest {
-            name: name.to_string(),
-        })
-        .await
-        .into_diagnostic()?;
-
-    let provider = response
-        .into_inner()
-        .provider
-        .ok_or_else(|| miette::miette!("provider missing from response"))?;
-
-    let credential_keys = provider.credentials.keys().cloned().collect::<Vec<_>>();
-    let config_keys = provider.config.keys().cloned().collect::<Vec<_>>();
-
-    println!("{}", "Provider:".cyan().bold());
-    println!();
-    println!("  {} {}", "Id:".dimmed(), provider.id);
-    println!("  {} {}", "Name:".dimmed(), provider.name);
-    println!("  {} {}", "Type:".dimmed(), provider.r#type);
-    println!(
-        "  {} {}",
-        "Credential keys:".dimmed(),
-        if credential_keys.is_empty() {
-            "<none>".to_string()
-        } else {
-            credential_keys.join(", ")
-        }
-    );
-    println!(
-        "  {} {}",
-        "Config keys:".dimmed(),
-        if config_keys.is_empty() {
-            "<none>".to_string()
-        } else {
-            config_keys.join(", ")
-        }
-    );
-
-    Ok(())
-}
-
-pub async fn provider_list(
-    server: &str,
-    limit: u32,
-    offset: u32,
-    names_only: bool,
-    tls: &TlsOptions,
-) -> Result<()> {
-    let mut client = grpc_client(server, tls).await?;
-    let response = client
-        .list_providers(ListProvidersRequest { limit, offset })
-        .await
-        .into_diagnostic()?;
-    let providers = response.into_inner().providers;
-
-    if providers.is_empty() {
-        if !names_only {
-            println!("No providers found.");
-        }
-        return Ok(());
-    }
-
-    if names_only {
-        for provider in providers {
-            println!("{}", provider.name);
-        }
-        return Ok(());
-    }
-
-    let name_width = providers
-        .iter()
-        .map(|provider| provider.name.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-    let type_width = providers
-        .iter()
-        .map(|provider| provider.r#type.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-
-    println!(
-        "{:<name_width$}  {:<type_width$}  {:<16}  {}",
-        "NAME".bold(),
-        "TYPE".bold(),
-        "CREDENTIAL_KEYS".bold(),
-        "CONFIG_KEYS".bold(),
-    );
-
-    for provider in providers {
-        println!(
-            "{:<name_width$}  {:<type_width$}  {:<16}  {}",
-            provider.name,
-            provider.r#type,
-            provider.credentials.len(),
-            provider.config.len(),
-        );
-    }
-
-    Ok(())
-}
-
-pub async fn provider_update(
-    server: &str,
-    name: &str,
-    from_existing: bool,
-    credentials: &[String],
-    config: &[String],
-    tls: &TlsOptions,
-) -> Result<()> {
-    if from_existing && !credentials.is_empty() {
-        return Err(miette::miette!(
-            "--from-existing cannot be combined with --credential"
-        ));
-    }
-
-    let mut client = grpc_client(server, tls).await?;
-
-    let mut credential_map = parse_credential_pairs(credentials)?;
-    let mut config_map = parse_key_value_pairs(config, "--config")?;
-
-    if from_existing {
-        // Fetch the existing provider to discover its type for credential lookup.
-        let existing = client
-            .get_provider(GetProviderRequest {
-                name: name.to_string(),
+        let response = match client
+            .delete_sandbox(DeleteSandboxRequest {
+                request_id: String::new(),
+                allow_missing: true,
+                name: name.clone(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    workspace.to_string(),
+                )),
             })
             .await
-            .into_diagnostic()?
-            .into_inner()
-            .provider
-            .ok_or_else(|| miette::miette!("provider '{name}' not found"))?;
-
-        let provider_type = existing.r#type;
-        let registry = ProviderRegistry::new();
-        let discovered = registry
-            .discover_existing(&provider_type)
-            .map_err(|err| miette::miette!("failed to discover existing provider data: {err}"))?;
-        let Some(discovered) = discovered else {
-            return Err(miette::miette!(
-                "no existing local credentials/config found for provider type '{provider_type}'"
-            ));
+        {
+            Ok(response) => response,
+            Err(status) => {
+                eprintln!(
+                    "{} Failed to delete sandbox {name}: {status}",
+                    "!".red().bold()
+                );
+                failures.push(name.clone());
+                continue;
+            }
         };
 
-        for (key, value) in discovered.credentials {
-            credential_map.entry(key).or_insert(value);
+        match response.into_inner().outcome() {
+            DeletionOutcome::Completed => println!("{} Deleted sandbox {name}", "✓".green().bold()),
+            DeletionOutcome::Accepted => println!(
+                "{} Sandbox {name} deletion accepted; cleanup is pending",
+                "✓".green().bold()
+            ),
+            DeletionOutcome::AlreadyAbsent => {
+                println!("{} Sandbox {name} already deleted", "✓".green().bold());
+            }
+            DeletionOutcome::Unspecified => {
+                eprintln!(
+                    "{} Unsupported deletion outcome for sandbox {name}",
+                    "!".red().bold()
+                );
+                failures.push(name.clone());
+                continue;
+            }
         }
-        for (key, value) in discovered.config {
-            config_map.entry(key).or_insert(value);
+        clear_last_sandbox_if_matches(gateway, workspace, name);
+    }
+
+    aggregate_delete_failures("sandbox", &failures)
+}
+
+/// How long `sandbox delete --all` waits for a root's children to finish
+/// deleting.
+const CHILD_DELETE_WAIT: Duration = Duration::from_mins(2);
+
+/// Wait until a root has no children left whose delete has started, since the
+/// gateway refuses to delete a root while any child remains. Only `--all`
+/// waits, and only on a root whose children it just deleted. Returns at once
+/// when a child is not being deleted or the children cannot be listed, and
+/// after [`CHILD_DELETE_WAIT`]; the delete then reports why it is refused.
+async fn wait_for_child_deletes(client: &mut GrpcClient, workspace: &str, name: &str) {
+    let deadline = Instant::now() + CHILD_DELETE_WAIT;
+    let mut announced = false;
+    loop {
+        let Ok(response) = client
+            .list_sandboxes(ListSandboxesRequest {
+                page_size: 1000,
+                page_token: String::new(),
+                label_selector: String::new(),
+                parent: name.to_string(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
+            })
+            .await
+        else {
+            return;
+        };
+        let children = response.into_inner().sandboxes;
+        let all_deleting = children
+            .iter()
+            .all(|child| child.phase() == SandboxPhase::Deleting as i32);
+        if children.is_empty() || !all_deleting || Instant::now() >= deadline {
+            return;
+        }
+        if !announced {
+            let noun = if children.len() == 1 {
+                "child sandbox"
+            } else {
+                "child sandboxes"
+            };
+            eprintln!(
+                "Waiting for {} {noun} of {name} to finish deleting",
+                children.len()
+            );
+            announced = true;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Stop a sandbox while retaining its persistent workspace.
+pub async fn sandbox_stop(
+    server: &str,
+    name: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    if let Ok(stopped) = stop_forwards_for_sandbox(workspace, name) {
+        for port in stopped {
+            eprintln!(
+                "{} Stopped forward of port {port} for sandbox {name}",
+                "✓".green().bold(),
+            );
         }
     }
 
-    let response = client
-        .update_provider(UpdateProviderRequest {
-            provider: Some(Provider {
-                id: String::new(),
-                name: name.to_string(),
-                r#type: String::new(),
-                credentials: credential_map,
-                config: config_map,
-            }),
+    let mut client = grpc_client(server, tls).await?;
+    let sandbox = client
+        .stop_sandbox(StopSandboxRequest {
+            request_id: String::new(),
+            name: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
         })
         .await
-        .into_diagnostic()?;
-
-    let provider = response
+        .into_diagnostic()?
         .into_inner()
-        .provider
-        .ok_or_else(|| miette::miette!("provider missing from response"))?;
-
-    println!("{} Updated provider {}", "✓".green().bold(), provider.name);
+        .sandbox
+        .ok_or_else(|| miette!("gateway returned no sandbox after stop"))?;
+    // A successful stop can preserve a canonical result when the transient
+    // compute resource is already gone. There is no Stopped event to wait for.
+    if sandbox.phase() == SandboxPhase::Completed as i32
+        || (sandbox.phase() == SandboxPhase::Error as i32 && has_main_process_result(&sandbox))
+    {
+        println!("{} Sandbox {name} already finished", "✓".green().bold());
+        return Ok(());
+    }
+    wait_for_lifecycle_phase(&mut client, sandbox, SandboxPhase::Stopped).await?;
+    println!("{} Stopped sandbox {name}", "✓".green().bold());
     Ok(())
 }
 
-pub async fn provider_delete(server: &str, names: &[String], tls: &TlsOptions) -> Result<()> {
+/// Start a stopped sandbox and wait until it is ready.
+pub async fn sandbox_start(
+    server: &str,
+    name: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
     let mut client = grpc_client(server, tls).await?;
-    for name in names {
-        let response = client
-            .delete_provider(DeleteProviderRequest { name: name.clone() })
-            .await
-            .into_diagnostic()?;
-        if response.into_inner().deleted {
-            println!("{} Deleted provider {name}", "✓".green().bold());
-        } else {
-            println!("{} Provider {name} not found", "!".yellow());
-        }
-    }
-    Ok(())
-}
-
-pub async fn gateway_inference_set(
-    server: &str,
-    provider_name: &str,
-    model_id: &str,
-    route_name: &str,
-    no_verify: bool,
-    tls: &TlsOptions,
-) -> Result<()> {
-    let progress = if std::io::stdout().is_terminal() {
-        let spinner = ProgressBar::new_spinner();
-        spinner.set_style(
-            ProgressStyle::with_template("{spinner:.cyan} {msg} ({elapsed})")
-                .unwrap_or_else(|_| ProgressStyle::default_spinner()),
-        );
-        spinner.set_message("Configuring inference...");
-        spinner.enable_steady_tick(Duration::from_millis(120));
-        Some(spinner)
-    } else {
-        None
-    };
-
-    let mut client = grpc_inference_client(server, tls).await?;
-    let response = client
-        .set_cluster_inference(SetClusterInferenceRequest {
-            provider_name: provider_name.to_string(),
-            model_id: model_id.to_string(),
-            route_name: route_name.to_string(),
-            verify: false,
-            no_verify,
+    let sandbox = client
+        .start_sandbox(StartSandboxRequest {
+            request_id: String::new(),
+            name: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
         })
-        .await;
-
-    if let Some(progress) = &progress {
-        progress.finish_and_clear();
-    }
-
-    let response = response.map_err(format_inference_status)?;
-
-    let configured = response.into_inner();
-    let label = if configured.route_name == "sandbox-system" {
-        "System inference configured:"
-    } else {
-        "Gateway inference configured:"
-    };
-    println!("{}", label.cyan().bold());
-    println!();
-    println!("  {} {}", "Route:".dimmed(), configured.route_name);
-    println!("  {} {}", "Provider:".dimmed(), configured.provider_name);
-    println!("  {} {}", "Model:".dimmed(), configured.model_id);
-    println!("  {} {}", "Version:".dimmed(), configured.version);
-    if configured.validation_performed {
-        println!("  {}", "Validated Endpoints:".dimmed());
-        for endpoint in configured.validated_endpoints {
-            println!("    - {} ({})", endpoint.url, endpoint.protocol);
-        }
-    }
+        .await
+        .into_diagnostic()?
+        .into_inner()
+        .sandbox
+        .ok_or_else(|| miette!("gateway returned no sandbox after start"))?;
+    wait_for_lifecycle_phase(&mut client, sandbox, SandboxPhase::Ready).await?;
+    println!("{} Started sandbox {name}", "✓".green().bold());
     Ok(())
 }
 
-pub async fn gateway_inference_update(
+/// Suspend a ready sandbox, retaining its memory state, and wait until it is suspended.
+pub async fn sandbox_suspend(
     server: &str,
-    provider_name: Option<&str>,
-    model_id: Option<&str>,
-    route_name: &str,
-    no_verify: bool,
+    name: &str,
+    workspace: &str,
     tls: &TlsOptions,
 ) -> Result<()> {
-    if provider_name.is_none() && model_id.is_none() {
-        return Err(miette::miette!(
-            "at least one of --provider or --model must be specified"
+    let mut client = grpc_client(server, tls).await?;
+    let sandbox = client
+        .suspend_sandbox(SuspendSandboxRequest {
+            name: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner()
+        .sandbox
+        .ok_or_else(|| miette!("gateway returned no sandbox after suspend"))?;
+    wait_for_lifecycle_phase(&mut client, sandbox, SandboxPhase::Suspended).await?;
+    if let Ok(stopped) = stop_forwards_for_sandbox(workspace, name) {
+        for port in stopped {
+            eprintln!(
+                "{} Stopped forward of port {port} for sandbox {name}",
+                "✓".green().bold(),
+            );
+        }
+    }
+
+    println!("{} Suspended sandbox {name}", "✓".green().bold());
+    Ok(())
+}
+
+/// Resume a suspended sandbox and wait until it is ready.
+pub async fn sandbox_resume(
+    server: &str,
+    name: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let mut client = grpc_client(server, tls).await?;
+    let sandbox = client
+        .resume_sandbox(ResumeSandboxRequest {
+            name: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+            restart_if_restore_fails: false,
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner()
+        .sandbox
+        .ok_or_else(|| miette!("gateway returned no sandbox after resume"))?;
+    wait_for_lifecycle_phase(&mut client, sandbox, SandboxPhase::Ready).await?;
+    println!("{} Resumed sandbox {name}", "✓".green().bold());
+    Ok(())
+}
+
+/// Whether `phase` means a lifecycle wait for `target` can no longer succeed
+/// without another lifecycle request.
+fn lifecycle_phase_blocks_target(target: SandboxPhase, phase: SandboxPhase) -> bool {
+    match target {
+        SandboxPhase::Ready => matches!(
+            phase,
+            SandboxPhase::Suspending | SandboxPhase::Suspended | SandboxPhase::Deleting
+        ),
+        SandboxPhase::Suspended => matches!(
+            phase,
+            SandboxPhase::Ready
+                | SandboxPhase::Starting
+                | SandboxPhase::Stopping
+                | SandboxPhase::Stopped
+                | SandboxPhase::Deleting
+        ),
+        SandboxPhase::Stopped => phase == SandboxPhase::Deleting,
+        _ => false,
+    }
+}
+
+fn lifecycle_phase_error(
+    sandbox: &Sandbox,
+    target: SandboxPhase,
+    phase: SandboxPhase,
+) -> Option<miette::Report> {
+    if phase == SandboxPhase::Error {
+        let detail = provisioning_blocker_message(sandbox.status.as_ref())
+            .unwrap_or_else(|| "sandbox entered Error".to_string());
+        return Some(miette!(
+            "{detail} while waiting for {}",
+            phase_name(target as i32)
         ));
     }
+    if lifecycle_phase_blocks_target(target, phase) {
+        return Some(miette!(
+            "sandbox entered {} while waiting for {}",
+            phase_name(phase as i32),
+            phase_name(target as i32)
+        ));
+    }
+    None
+}
 
-    let mut client = grpc_inference_client(server, tls).await?;
+async fn wait_for_lifecycle_phase(
+    client: &mut GrpcClient,
+    sandbox: Sandbox,
+    target: SandboxPhase,
+) -> Result<Sandbox> {
+    let current = SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown);
+    if current == target {
+        return Ok(sandbox);
+    }
+    if let Some(err) = lifecycle_phase_error(&sandbox, target, current) {
+        return Err(err);
+    }
 
-    // Fetch current config to use as base for the partial update.
-    let current = client
-        .get_cluster_inference(GetClusterInferenceRequest {
-            route_name: route_name.to_string(),
+    let timeout = Duration::from_secs(
+        std::env::var("OPENSHELL_LIFECYCLE_TIMEOUT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(300),
+    );
+    let sandbox_name = sandbox.object_name().to_string();
+    let workspace = sandbox.object_workspace().to_string();
+    let mut stream = client
+        .watch_sandbox(WatchSandboxRequest {
+            sandbox: sandbox_name,
+            workspace_scope: Some(openshell_core::proto::workspace_selector(workspace.clone())),
+            follow_status: true,
+            follow_logs: false,
+            follow_events: false,
+            log_tail_lines: 0,
+            event_tail: 0,
+            stop_on_terminal: false,
+            since_time: None,
+            log_sources: Vec::new(),
+            log_min_level: String::new(),
+            resume_after_cursor: String::new(),
         })
         .await
         .into_diagnostic()?
         .into_inner();
 
-    let provider = provider_name.unwrap_or(&current.provider_name);
-    let model = model_id.unwrap_or(&current.model_id);
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(miette!(
+                "timed out after {}s waiting for sandbox to reach {target:?}",
+                timeout.as_secs()
+            ));
+        }
+        let event = tokio::time::timeout(remaining, stream.next())
+            .await
+            .map_err(|_| {
+                miette!(
+                    "timed out after {}s waiting for sandbox to reach {target:?}",
+                    timeout.as_secs()
+                )
+            })?
+            .ok_or_else(|| miette!("sandbox watch ended before reaching {target:?}"))?
+            .into_diagnostic()?;
+        if let Some(openshell_core::proto::sandbox_stream_event::Payload::Sandbox(sandbox)) =
+            event.payload
+        {
+            let phase = SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown);
+            if phase == target {
+                return Ok(sandbox);
+            }
+            if let Some(err) = lifecycle_phase_error(&sandbox, target, phase) {
+                return Err(err);
+            }
+        }
+    }
+}
 
-    let progress = if std::io::stdout().is_terminal() {
-        let spinner = ProgressBar::new_spinner();
-        spinner.set_style(
-            ProgressStyle::with_template("{spinner:.cyan} {msg} ({elapsed})")
-                .unwrap_or_else(|_| ProgressStyle::default_spinner()),
-        );
-        spinner.set_message("Configuring inference...");
-        spinner.enable_steady_tick(Duration::from_millis(120));
-        Some(spinner)
-    } else {
-        None
-    };
-
+#[allow(clippy::too_many_arguments)] // user-facing CLI command
+pub async fn service_expose(
+    server: &str,
+    sandbox: &str,
+    service: &str,
+    target_port: u16,
+    authorization_mode: ServiceAuthorizationMode,
+    backend_http_version: ServiceBackendHttpVersion,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let mut client = grpc_client(server, tls).await?;
     let response = client
-        .set_cluster_inference(SetClusterInferenceRequest {
-            provider_name: provider.to_string(),
-            model_id: model.to_string(),
-            route_name: route_name.to_string(),
-            verify: false,
-            no_verify,
+        .expose_service(ExposeServiceRequest {
+            request_id: String::new(),
+            sandbox: sandbox.to_string(),
+            name: service.to_string(),
+            target_port: u32::from(target_port),
+            domain: true,
+            authorization_mode: authorization_mode as i32,
+            backend_http_version: backend_http_version as i32,
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
         })
-        .await;
+        .await
+        .map_err(|status| service_status_error("expose service", "sandbox:write", sandbox, status))?
+        .into_inner();
 
-    if let Some(progress) = &progress {
-        progress.finish_and_clear();
+    if backend_http_version == ServiceBackendHttpVersion::Http2
+        && response.endpoint.as_ref().is_none_or(|endpoint| {
+            endpoint.backend_http_version() != ServiceBackendHttpVersion::Http2
+        })
+    {
+        return Err(miette!(
+            "the gateway did not confirm the HTTP/2 backend and may have saved an HTTP/1.1 declaration. Upgrade the gateway and expose the service again"
+        ));
     }
 
-    let response = response.map_err(format_inference_status)?;
-
-    let configured = response.into_inner();
-    let label = if configured.route_name == "sandbox-system" {
-        "System inference updated:"
+    if service.is_empty() {
+        println!(
+            "{} Exposed sandbox {} -> 127.0.0.1:{}",
+            "✓".green().bold(),
+            sandbox.bold(),
+            target_port,
+        );
     } else {
-        "Gateway inference updated:"
-    };
-    println!("{}", label.cyan().bold());
-    println!();
-    println!("  {} {}", "Route:".dimmed(), configured.route_name);
-    println!("  {} {}", "Provider:".dimmed(), configured.provider_name);
-    println!("  {} {}", "Model:".dimmed(), configured.model_id);
-    println!("  {} {}", "Version:".dimmed(), configured.version);
-    if configured.validation_performed {
-        println!("  {}", "Validated Endpoints:".dimmed());
-        for endpoint in configured.validated_endpoints {
-            println!("    - {} ({})", endpoint.url, endpoint.protocol);
-        }
+        println!(
+            "{} Exposed service {} on sandbox {} -> 127.0.0.1:{}",
+            "✓".green().bold(),
+            service.bold(),
+            sandbox.bold(),
+            target_port,
+        );
+    }
+    if response.url.is_empty() {
+        println!("  {NO_PUBLIC_SERVICE_URL}");
+    } else {
+        let url = preferred_service_url(&response, server);
+        println!("  URL: {}", url.cyan());
     }
     Ok(())
 }
 
-pub async fn gateway_inference_get(
+#[allow(clippy::too_many_arguments)] // user-facing CLI command
+pub async fn service_list(
     server: &str,
-    route_name: Option<&str>,
+    sandbox: Option<&str>,
+    page_size: i32,
+    page_token: &str,
+    workspace: &str,
+    all_workspaces: bool,
+    output: &str,
     tls: &TlsOptions,
 ) -> Result<()> {
-    let mut client = grpc_inference_client(server, tls).await?;
+    let mut client = grpc_client(server, tls).await?;
+    let response = client
+        .list_services(ListServicesRequest {
+            sandbox: sandbox.unwrap_or_default().to_string(),
+            page_size,
+            page_token: page_token.to_string(),
+            workspace_scope: Some(if all_workspaces {
+                openshell_core::proto::all_workspaces_selector()
+            } else {
+                openshell_core::proto::workspace_selector(workspace)
+            }),
+        })
+        .await
+        .map_err(|status| {
+            service_status_error(
+                "list services",
+                "sandbox:read",
+                sandbox.unwrap_or_default(),
+                status,
+            )
+        })?
+        .into_inner();
 
-    if let Some(name) = route_name {
-        // Show a single route (--system was specified).
+    let next_page_token = response.next_page_token.clone();
+    let services = response
+        .services
+        .iter()
+        .filter_map(|response| service_endpoint_to_json(response, server))
+        .collect::<Vec<_>>();
+    if crate::output::print_paginated_output_collection(
+        output,
+        "services",
+        &services,
+        &next_page_token,
+        Clone::clone,
+    )? {
+        return Ok(());
+    }
+    crate::output::print_next_page_token(&next_page_token);
+
+    if response.services.is_empty() {
+        if let Some(sandbox) = sandbox {
+            println!("No services exposed for sandbox {sandbox}.");
+        } else {
+            println!("No services exposed.");
+        }
+        return Ok(());
+    }
+
+    print_service_endpoint_table(&response.services, server, all_workspaces);
+    Ok(())
+}
+
+pub async fn service_get(
+    server: &str,
+    sandbox: &str,
+    service: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let mut client = grpc_client(server, tls).await?;
+    let response = client
+        .get_service(GetServiceRequest {
+            sandbox: (sandbox).to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+            name: service.to_string(),
+        })
+        .await
+        .map_err(|status| service_status_error("get service", "sandbox:read", sandbox, status))?
+        .into_inner();
+
+    print_service_endpoint_table(&[response], server, false);
+    Ok(())
+}
+
+pub async fn service_delete(
+    server: &str,
+    sandbox: &str,
+    service: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let mut client = grpc_client(server, tls).await?;
+    let response = client
+        .delete_service(DeleteServiceRequest {
+            request_id: String::new(),
+            allow_missing: false,
+            sandbox: sandbox.to_string(),
+            name: service.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+        })
+        .await
+        .map_err(|status| service_status_error("delete service", "sandbox:write", sandbox, status))?
+        .into_inner();
+
+    if !deletion_completed(response.outcome)? {
+        return Err(miette!("delete service failed: service endpoint not found"));
+    }
+
+    if service.is_empty() {
+        println!(
+            "{} Deleted exposed sandbox {}",
+            "✓".green().bold(),
+            sandbox.bold(),
+        );
+    } else {
+        println!(
+            "{} Deleted service {} on sandbox {}",
+            "✓".green().bold(),
+            service.bold(),
+            sandbox.bold(),
+        );
+    }
+    Ok(())
+}
+
+fn service_status_error(
+    action: &str,
+    required_scope: &str,
+    sandbox: &str,
+    status: Status,
+) -> miette::Report {
+    let message = status.message();
+    match status.code() {
+        Code::PermissionDenied => {
+            miette!("{action} failed: permission denied (requires {required_scope})")
+        }
+        Code::Unauthenticated => miette!("{action} failed: authentication required"),
+        Code::NotFound if message == "sandbox not found" && !sandbox.is_empty() => {
+            miette!(
+                "{action} failed: sandbox \"{sandbox}\" not found (the first argument is the sandbox name, not the service name)"
+            )
+        }
+        Code::NotFound if message == "sandbox not found" => {
+            miette!("{action} failed: sandbox not found")
+        }
+        Code::NotFound if message == "service endpoint not found" => {
+            miette!("{action} failed: service endpoint not found")
+        }
+        Code::InvalidArgument if !message.is_empty() => {
+            miette!("{action} failed: invalid request: {message}")
+        }
+        _ => miette!("{action} failed: {status}"),
+    }
+}
+
+fn print_service_endpoint_table(
+    services: &[ServiceEndpointResponse],
+    gateway_endpoint: &str,
+    all_workspaces: bool,
+) {
+    let rows = services
+        .iter()
+        .filter_map(|response| {
+            let endpoint = response.endpoint.as_ref()?;
+            let workspace = endpoint
+                .metadata
+                .as_ref()
+                .map_or("", |m| m.workspace.as_str());
+            let service = service_display_name(&endpoint.name).to_string();
+            let target = format!("127.0.0.1:{}", endpoint.target_port);
+            let authorization = service_authorization_mode_name(endpoint.authorization_mode);
+            let url = if response.url.is_empty() {
+                String::new()
+            } else {
+                preferred_service_url(response, gateway_endpoint)
+            };
+            Some((
+                workspace.to_string(),
+                endpoint.sandbox.clone(),
+                service,
+                target,
+                authorization,
+                url,
+            ))
+        })
+        .collect::<Vec<_>>();
+
+    if rows.is_empty() {
+        return;
+    }
+
+    let ws_width = if all_workspaces {
+        rows.iter()
+            .map(|(ws, _, _, _, _, _)| ws.len())
+            .max()
+            .unwrap_or(9)
+            .max(9)
+    } else {
+        0
+    };
+    let sandbox_width = rows
+        .iter()
+        .map(|(_, sandbox, _, _, _, _)| sandbox.len())
+        .max()
+        .unwrap_or(7)
+        .max(7);
+    let service_width = rows
+        .iter()
+        .map(|(_, _, service, _, _, _)| service.len())
+        .max()
+        .unwrap_or(7)
+        .max(7);
+    let target_width = rows
+        .iter()
+        .map(|(_, _, _, target, _, _)| target.len())
+        .max()
+        .unwrap_or(6)
+        .max(6);
+
+    if all_workspaces {
+        println!(
+            "{:<ws_width$}  {:<sandbox_width$}  {:<service_width$}  {:<target_width$}  {:<20}  {}",
+            "WORKSPACE".bold(),
+            "SANDBOX".bold(),
+            "SERVICE".bold(),
+            "TARGET".bold(),
+            "AUTHORIZATION".bold(),
+            "URL".bold(),
+        );
+    } else {
+        println!(
+            "{:<sandbox_width$}  {:<service_width$}  {:<target_width$}  {:<20}  {}",
+            "SANDBOX".bold(),
+            "SERVICE".bold(),
+            "TARGET".bold(),
+            "AUTHORIZATION".bold(),
+            "URL".bold(),
+        );
+    }
+
+    for (workspace, sandbox, service, target, authorization, url) in rows {
+        if all_workspaces {
+            println!(
+                "{workspace:<ws_width$}  {sandbox:<sandbox_width$}  {service:<service_width$}  {target:<target_width$}  {authorization:<20}  {url}"
+            );
+        } else {
+            println!(
+                "{sandbox:<sandbox_width$}  {service:<service_width$}  {target:<target_width$}  {authorization:<20}  {url}"
+            );
+        }
+    }
+}
+
+fn service_endpoint_to_json(
+    response: &ServiceEndpointResponse,
+    gateway_endpoint: &str,
+) -> Option<serde_json::Value> {
+    let endpoint = response.endpoint.as_ref()?;
+    let workspace = endpoint
+        .metadata
+        .as_ref()
+        .map_or("", |metadata| metadata.workspace.as_str());
+    let url = if response.url.is_empty() {
+        String::new()
+    } else {
+        preferred_service_url(response, gateway_endpoint)
+    };
+
+    Some(serde_json::json!({
+        "workspace": workspace,
+        "sandbox": endpoint.sandbox,
+        "service": endpoint.name,
+        "target_port": endpoint.target_port,
+        "authorization_mode": service_authorization_mode_name(endpoint.authorization_mode),
+        "url": url,
+        "application_url": response.application_url,
+        "gateway_url": service_url_for_gateway(&response.gateway_url, gateway_endpoint),
+    }))
+}
+
+const NO_PUBLIC_SERVICE_URL: &str = "No public URL is configured for this service. Ask the gateway operator to configure application ingress or gateway service routing.";
+
+fn service_display_name(service: &str) -> &str {
+    if service.is_empty() { "-" } else { service }
+}
+
+fn service_authorization_mode_name(mode: i32) -> &'static str {
+    match ServiceAuthorizationMode::try_from(mode).unwrap_or(ServiceAuthorizationMode::Strip) {
+        ServiceAuthorizationMode::BearerPassthrough => "bearer_passthrough",
+        ServiceAuthorizationMode::Unspecified | ServiceAuthorizationMode::Strip => "strip",
+    }
+}
+
+/// Application origins are independent of the gateway transport. Only legacy
+/// gateway URLs inherit a caller's external gateway port.
+fn preferred_service_url(response: &ServiceEndpointResponse, gateway: &str) -> String {
+    if response.application_url.is_empty() {
+        service_url_for_gateway(&response.url, gateway)
+    } else {
+        response.application_url.clone()
+    }
+}
+
+fn service_url_for_gateway(service_url: &str, gateway_endpoint: &str) -> String {
+    let (Ok(mut service_url), Ok(gateway_endpoint)) = (
+        url::Url::parse(service_url),
+        url::Url::parse(gateway_endpoint),
+    ) else {
+        return service_url.to_string();
+    };
+
+    if service_url
+        .set_port(gateway_endpoint.port_or_known_default())
+        .is_err()
+    {
+        return service_url.to_string();
+    }
+
+    service_url.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Workspace commands
+// ---------------------------------------------------------------------------
+
+pub async fn workspace_create(
+    server: &str,
+    name: &str,
+    label_args: &[String],
+    output: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    use openshell_core::proto::CreateWorkspaceRequest;
+
+    let labels = label_args
+        .iter()
+        .filter_map(|arg| {
+            let (k, v) = arg.split_once('=')?;
+            Some((k.to_string(), v.to_string()))
+        })
+        .collect::<HashMap<String, String>>();
+
+    let mut client = grpc_client(server, tls).await?;
+    let response = client
+        .create_workspace(CreateWorkspaceRequest {
+            request_id: String::new(),
+            name: name.to_string(),
+            labels,
+        })
+        .await
+        .into_diagnostic()?;
+
+    let workspace = response
+        .into_inner()
+        .workspace
+        .ok_or_else(|| miette!("workspace missing from response"))?;
+
+    if crate::output::print_output_single(output, &workspace, workspace_to_json)? {
+        return Ok(());
+    }
+
+    println!(
+        "{} Created workspace {}",
+        "✓".green().bold(),
+        workspace.object_name().bold()
+    );
+
+    Ok(())
+}
+
+pub async fn workspace_get(server: &str, name: &str, output: &str, tls: &TlsOptions) -> Result<()> {
+    use openshell_core::proto::GetWorkspaceRequest;
+
+    let mut client = grpc_client(server, tls).await?;
+    let response = client
+        .get_workspace(GetWorkspaceRequest {
+            name: name.to_string(),
+        })
+        .await
+        .into_diagnostic()?;
+
+    let workspace = response
+        .into_inner()
+        .workspace
+        .ok_or_else(|| miette!("workspace missing from response"))?;
+
+    if crate::output::print_output_single(output, &workspace, workspace_to_json)? {
+        return Ok(());
+    }
+
+    println!("{}", "Workspace:".cyan().bold());
+    println!();
+    println!("  {} {}", "Name:".dimmed(), workspace.object_name());
+    if let Some(meta) = &workspace.metadata {
+        println!("  {} {}", "Id:".dimmed(), meta.id);
+        println!(
+            "  {} {}",
+            "Resource version:".dimmed(),
+            meta.resource_version
+        );
+        if meta.created_time.is_some() {
+            println!(
+                "  {} {}",
+                "Created:".dimmed(),
+                format_epoch_ms(proto_timestamp_ms(meta.created_time.as_ref()))
+            );
+        }
+        if !meta.labels.is_empty() {
+            println!(
+                "  {} {}",
+                "Labels:".dimmed(),
+                meta.labels
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
+
+    Ok(())
+}
+
+pub async fn workspace_list(
+    server: &str,
+    page_size: i32,
+    page_token: &str,
+    label_selector: &str,
+    output: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    use openshell_core::proto::ListWorkspacesRequest;
+
+    let mut client = grpc_client(server, tls).await?;
+    let response = client
+        .list_workspaces(ListWorkspacesRequest {
+            page_size,
+            page_token: page_token.to_string(),
+            label_selector: label_selector.to_string(),
+        })
+        .await
+        .into_diagnostic()?;
+    let response = response.into_inner();
+    let next_page_token = response.next_page_token;
+    let workspaces = response.workspaces;
+
+    if crate::output::print_paginated_output_collection(
+        output,
+        "workspaces",
+        &workspaces,
+        &next_page_token,
+        workspace_to_json,
+    )? {
+        return Ok(());
+    }
+    crate::output::print_next_page_token(&next_page_token);
+
+    if workspaces.is_empty() {
+        println!("No workspaces found.");
+        return Ok(());
+    }
+
+    let name_width = workspaces
+        .iter()
+        .map(|w| w.object_name().len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+
+    println!(
+        "{:<name_width$}  {:<12}  {:<20}  {}",
+        "NAME".bold(),
+        "STATUS".bold(),
+        "CREATED".bold(),
+        "LABELS".bold(),
+    );
+
+    for workspace in &workspaces {
+        let status = workspace_phase_display(workspace);
+        let created = workspace.metadata.as_ref().map_or_else(String::new, |m| {
+            format_epoch_ms(proto_timestamp_ms(m.created_time.as_ref()))
+        });
+        let labels = workspace.metadata.as_ref().map_or_else(String::new, |m| {
+            m.labels
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
+        println!(
+            "{:<name_width$}  {:<12}  {:<20}  {}",
+            workspace.object_name(),
+            status,
+            created,
+            labels,
+        );
+    }
+
+    Ok(())
+}
+
+pub async fn workspace_delete(server: &str, names: &[String], tls: &TlsOptions) -> Result<()> {
+    use openshell_core::proto::DeleteWorkspaceRequest;
+
+    let mut client = grpc_client(server, tls).await?;
+    for name in names {
         let response = client
-            .get_cluster_inference(GetClusterInferenceRequest {
-                route_name: name.to_string(),
+            .delete_workspace(DeleteWorkspaceRequest {
+                request_id: String::new(),
+                allow_missing: false,
+                name: name.clone(),
             })
             .await
             .into_diagnostic()?;
-
-        let configured = response.into_inner();
-        let label = if name == "sandbox-system" {
-            "System inference:"
+        if deletion_completed(response.into_inner().outcome)? {
+            println!("{} Deleted workspace {name}", "✓".green().bold());
         } else {
-            "Gateway inference:"
-        };
-        println!("{}", label.cyan().bold());
-        println!();
-        println!("  {} {}", "Provider:".dimmed(), configured.provider_name);
-        println!("  {} {}", "Model:".dimmed(), configured.model_id);
-        println!("  {} {}", "Version:".dimmed(), configured.version);
-    } else {
-        // Show both routes by default.
-        print_inference_route(&mut client, "Gateway inference", "").await;
-        println!();
-        print_inference_route(&mut client, "System inference", "sandbox-system").await;
+            println!("{} Workspace {name} not found", "!".yellow());
+        }
     }
     Ok(())
 }
 
-async fn print_inference_route(
-    client: &mut crate::tls::GrpcInferenceClient,
-    label: &str,
-    route_name: &str,
-) {
-    match client
-        .get_cluster_inference(GetClusterInferenceRequest {
-            route_name: route_name.to_string(),
+pub async fn workspace_member_add(
+    server: &str,
+    workspace: &str,
+    subject: &str,
+    role: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    use openshell_core::proto::{AddWorkspaceMemberRequest, WorkspaceRole};
+
+    let role_val = match role.to_lowercase().as_str() {
+        "user" => WorkspaceRole::User,
+        "admin" => WorkspaceRole::Admin,
+        _ => {
+            return Err(miette!(
+                "invalid role '{}': must be 'user' or 'admin'",
+                role
+            ));
+        }
+    };
+
+    let mut client = grpc_client(server, tls).await?;
+    let response = client
+        .add_workspace_member(AddWorkspaceMemberRequest {
+            request_id: String::new(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+            principal_subject: subject.to_string(),
+            role: role_val.into(),
         })
         .await
-    {
-        Ok(response) => {
-            let configured = response.into_inner();
-            println!("{}", format!("{label}:").cyan().bold());
-            println!();
-            println!("  {} {}", "Provider:".dimmed(), configured.provider_name);
-            println!("  {} {}", "Model:".dimmed(), configured.model_id);
-            println!("  {} {}", "Version:".dimmed(), configured.version);
-        }
-        Err(e) if e.code() == Code::NotFound => {
-            println!("{}", format!("{label}:").cyan().bold());
-            println!();
-            println!("  {}", "Not configured".dimmed());
-        }
-        Err(e) => {
-            println!("{}", format!("{label}:").cyan().bold());
-            println!();
-            println!("  {} {}", "Error:".red(), e.message());
-        }
+        .into_diagnostic()?;
+
+    let member = response
+        .into_inner()
+        .member
+        .ok_or_else(|| miette!("member missing from response"))?;
+
+    println!(
+        "{} Added {} to workspace {} as {}",
+        "✓".green().bold(),
+        member.principal_subject.bold(),
+        workspace.bold(),
+        role,
+    );
+
+    Ok(())
+}
+
+pub async fn workspace_member_remove(
+    server: &str,
+    workspace: &str,
+    subject: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    use openshell_core::proto::RemoveWorkspaceMemberRequest;
+
+    let mut client = grpc_client(server, tls).await?;
+    let response = client
+        .remove_workspace_member(RemoveWorkspaceMemberRequest {
+            request_id: String::new(),
+            allow_missing: true,
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+            principal_subject: subject.to_string(),
+        })
+        .await
+        .into_diagnostic()?;
+
+    if deletion_completed(response.into_inner().outcome)? {
+        println!(
+            "{} Removed {} from workspace {}",
+            "✓".green().bold(),
+            subject.bold(),
+            workspace.bold(),
+        );
+    } else {
+        println!(
+            "{} Member {} not found in workspace {}",
+            "!".yellow(),
+            subject,
+            workspace,
+        );
+    }
+
+    Ok(())
+}
+
+pub async fn workspace_member_list(
+    server: &str,
+    workspace: &str,
+    page_size: i32,
+    page_token: &str,
+    output: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    use openshell_core::proto::ListWorkspaceMembersRequest;
+
+    let mut client = grpc_client(server, tls).await?;
+    let response = client
+        .list_workspace_members(ListWorkspaceMembersRequest {
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+            page_size,
+            page_token: page_token.to_string(),
+        })
+        .await
+        .into_diagnostic()?;
+    let response = response.into_inner();
+    let next_page_token = response.next_page_token;
+    let members = response.members;
+
+    if crate::output::print_paginated_output_collection(
+        output,
+        "members",
+        &members,
+        &next_page_token,
+        workspace_member_to_json,
+    )? {
+        return Ok(());
+    }
+    crate::output::print_next_page_token(&next_page_token);
+
+    if members.is_empty() {
+        println!("No members found in workspace {workspace}.");
+        return Ok(());
+    }
+
+    let subject_width = members
+        .iter()
+        .map(|m| m.principal_subject.len())
+        .max()
+        .unwrap_or(7)
+        .max(7);
+
+    println!("{:<subject_width$}  {}", "SUBJECT".bold(), "ROLE".bold());
+
+    for member in &members {
+        let role_str = workspace_member_role_name(member.role);
+        println!("{:<subject_width$}  {}", member.principal_subject, role_str);
+    }
+
+    Ok(())
+}
+
+fn workspace_member_role_name(role: i32) -> &'static str {
+    use openshell_core::proto::WorkspaceRole;
+
+    match WorkspaceRole::try_from(role) {
+        Ok(WorkspaceRole::Admin) => "admin",
+        Ok(WorkspaceRole::User) => "user",
+        _ => "unknown",
     }
 }
 
-fn format_inference_status(status: Status) -> miette::Report {
-    let message = status.message().trim();
+fn workspace_member_to_json(member: &openshell_core::proto::WorkspaceMember) -> serde_json::Value {
+    serde_json::json!({
+        "subject": member.principal_subject,
+        "role": workspace_member_role_name(member.role),
+    })
+}
 
-    if message.is_empty() {
-        return miette::miette!("inference configuration failed ({})", status.code());
+fn workspace_phase_str(workspace: &openshell_core::proto::Workspace) -> &'static str {
+    use openshell_core::proto::datamodel::v1::WorkspacePhase;
+    let phase = workspace
+        .status
+        .as_ref()
+        .and_then(|s| WorkspacePhase::try_from(s.phase).ok())
+        .unwrap_or(WorkspacePhase::Active);
+    match phase {
+        WorkspacePhase::Terminating => "Terminating",
+        _ => "Active",
     }
+}
 
-    miette::miette!("{message}")
+fn workspace_phase_display(workspace: &openshell_core::proto::Workspace) -> String {
+    let s = workspace_phase_str(workspace);
+    if s == "Terminating" {
+        s.yellow().to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn workspace_to_json(workspace: &openshell_core::proto::Workspace) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    if let Some(meta) = &workspace.metadata {
+        obj.insert("name".to_string(), serde_json::json!(meta.name));
+        obj.insert("id".to_string(), serde_json::json!(meta.id));
+        obj.insert(
+            "resource_version".to_string(),
+            serde_json::json!(meta.resource_version),
+        );
+        if meta.created_time.is_some() {
+            obj.insert(
+                "created_at".to_string(),
+                serde_json::json!(format_epoch_ms(proto_timestamp_ms(
+                    meta.created_time.as_ref()
+                ))),
+            );
+        }
+        if !meta.labels.is_empty() {
+            obj.insert("labels".to_string(), serde_json::json!(meta.labels));
+        }
+    }
+    obj.insert(
+        "status".to_string(),
+        serde_json::json!(workspace_phase_str(workspace)),
+    );
+    serde_json::Value::Object(obj)
 }
 
 pub fn git_repo_root(local_path: &Path) -> Result<PathBuf> {
+    discover_git_repo_root(local_path)?
+        .ok_or_else(|| miette::miette!("path is outside a Git work tree: {}", local_path.display()))
+}
+
+/// Only return `None` when Git reports no repository and no ancestor has a
+/// `.git` entry. A corrupt repository can produce the same Git diagnostic.
+fn discover_git_repo_root(local_path: &Path) -> Result<Option<PathBuf>> {
     let git_dir = if local_path.is_dir() {
         local_path
     } else {
@@ -3646,7 +5987,12 @@ pub fn git_repo_root(local_path: &Path) -> Result<PathBuf> {
             .parent()
             .ok_or_else(|| miette::miette!("path has no parent: {}", local_path.display()))?
     };
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    scrub_git_env(&mut command);
+    let output = command
+        .env("LC_ALL", "C")
+        .env_remove("GIT_CEILING_DIRECTORIES")
+        .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(git_dir)
         .output()
@@ -3654,6 +6000,32 @@ pub fn git_repo_root(local_path: &Path) -> Result<PathBuf> {
         .wrap_err("failed to run git rev-parse")?;
 
     if !output.status.success() {
+        if output.status.code() == Some(128)
+            && String::from_utf8_lossy(&output.stderr).trim_end()
+                == "fatal: not a git repository (or any of the parent directories): .git"
+        {
+            for ancestor in git_dir.ancestors() {
+                let marker = ancestor.join(".git");
+                match std::fs::symlink_metadata(&marker) {
+                    Ok(_) => {
+                        return Err(miette::miette!(
+                            "Git repository discovery failed despite an existing .git entry: {}",
+                            marker.display()
+                        ));
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(err).into_diagnostic().wrap_err_with(|| {
+                            format!(
+                                "failed to inspect Git repository marker: {}",
+                                marker.display()
+                            )
+                        });
+                    }
+                }
+            }
+            return Ok(None);
+        }
         return Err(miette::miette!(
             "git rev-parse --show-toplevel failed with status {}",
             output.status
@@ -3667,24 +6039,25 @@ pub fn git_repo_root(local_path: &Path) -> Result<PathBuf> {
         ));
     }
 
-    Ok(PathBuf::from(root))
+    Ok(Some(PathBuf::from(root)))
 }
 
 pub fn git_sync_files(local_path: &Path) -> Result<(PathBuf, Vec<String>)> {
-    let repo_root = std::fs::canonicalize(git_repo_root(local_path)?)
-        .into_diagnostic()
-        .wrap_err("failed to canonicalize git repository root")?;
-    let local_path = if local_path.is_absolute() {
-        local_path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .into_diagnostic()
-            .wrap_err("failed to resolve current directory")?
-            .join(local_path)
-    };
     let local_path = std::fs::canonicalize(local_path)
         .into_diagnostic()
         .wrap_err("failed to canonicalize local upload path")?;
+    let repo_root = git_repo_root(&local_path)?;
+    git_sync_files_in_repo(&local_path, &repo_root, local_path.is_file())
+}
+
+fn git_sync_files_in_repo(
+    local_path: &Path,
+    repo_root: &Path,
+    is_file: bool,
+) -> Result<(PathBuf, Vec<String>)> {
+    let repo_root = std::fs::canonicalize(repo_root)
+        .into_diagnostic()
+        .wrap_err("failed to canonicalize git repository root")?;
     let relative_path = local_path
         .strip_prefix(&repo_root)
         .into_diagnostic()
@@ -3696,25 +6069,55 @@ pub fn git_sync_files(local_path: &Path) -> Result<(PathBuf, Vec<String>)> {
             )
         })?;
 
-    let is_file = local_path.is_file();
-    let base_dir = if is_file {
-        local_path
+    let listing = git_upload_listing(&repo_root, relative_path, &[])?;
+    if is_file {
+        let base_dir = local_path
             .parent()
             .map(Path::to_path_buf)
-            .ok_or_else(|| miette::miette!("path has no parent: {}", local_path.display()))?
-    } else {
-        local_path.clone()
-    };
-    let pathspec = if relative_path.as_os_str().is_empty() {
-        None
-    } else {
-        Some(relative_path.to_string_lossy().into_owned())
-    };
+            .ok_or_else(|| miette::miette!("path has no parent: {}", local_path.display()))?;
+        let basename = git_selected_file_basename(&repo_root, relative_path, &listing)?;
+        return Ok((base_dir, basename.into_iter().collect()));
+    }
 
-    let output = Command::new("git")
-        .args(["ls-files", "-co", "--exclude-standard", "-z"])
-        .args(pathspec.as_deref())
-        .current_dir(&repo_root)
+    let mut files = Vec::new();
+    for entry in listing
+        .split_terminator('\0')
+        .filter(|entry| !entry.is_empty())
+    {
+        let path = Path::new(entry)
+            .strip_prefix(relative_path)
+            .into_diagnostic()?;
+        if !path.as_os_str().is_empty() {
+            files.push(path.to_string_lossy().into_owned());
+        }
+    }
+
+    Ok((local_path.to_path_buf(), files))
+}
+
+fn git_upload_listing(
+    repo_root: &Path,
+    relative_path: &Path,
+    git_options: &[&str],
+) -> Result<String> {
+    let pathspec = (!relative_path.as_os_str().is_empty()).then_some(relative_path);
+
+    let mut command = Command::new("git");
+    scrub_git_env(&mut command);
+    let output = command
+        .env_remove("GIT_GLOB_PATHSPECS")
+        .env_remove("GIT_ICASE_PATHSPECS")
+        .args(git_options)
+        .args([
+            "--literal-pathspecs",
+            "ls-files",
+            "-co",
+            "--exclude-standard",
+            "-z",
+            "--",
+        ])
+        .args(pathspec)
+        .current_dir(repo_root)
         .output()
         .into_diagnostic()
         .wrap_err("failed to run git ls-files")?;
@@ -3726,61 +6129,587 @@ pub fn git_sync_files(local_path: &Path) -> Result<(PathBuf, Vec<String>)> {
         ));
     }
 
-    let mut files = Vec::new();
-    for entry in output.stdout.split(|byte| *byte == 0) {
-        if entry.is_empty() {
-            continue;
-        }
-        let repo_relative = Path::new(std::str::from_utf8(entry).into_diagnostic()?);
-        let path = if is_file {
-            repo_relative
-                .file_name()
-                .map(PathBuf::from)
-                .ok_or_else(|| {
-                    miette::miette!("path has no file name: {}", repo_relative.display())
-                })?
-        } else if relative_path.as_os_str().is_empty() {
-            repo_relative.to_path_buf()
-        } else {
-            repo_relative
-                .strip_prefix(relative_path)
-                .into_diagnostic()?
-                .to_path_buf()
-        };
-        if path.as_os_str().is_empty() {
-            continue;
-        }
-        files.push(path.to_string_lossy().into_owned());
+    String::from_utf8(output.stdout).into_diagnostic()
+}
+
+fn git_selected_file_basename(
+    repo_root: &Path,
+    relative_path: &Path,
+    listing: &str,
+) -> Result<Option<String>> {
+    let depth = relative_path.components().count();
+    // Deeper matches are stale index entries below a directory replaced by the source file.
+    let mut matches = listing
+        .split_terminator('\0')
+        .map(Path::new)
+        .filter(|path| path.components().count() == depth);
+    let Some(git_path) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.any(|path| path != git_path) {
+        return Err(miette::miette!(
+            "Git returned multiple paths for {}",
+            relative_path.display()
+        ));
     }
 
-    Ok((base_dir, files))
+    if git_path != relative_path && !git_path_names_source(repo_root, git_path, relative_path) {
+        // The normalized match can name a different directory entry. Use Git's
+        // exact filename lookup to establish eligibility for the source.
+        let exact_listing = git_upload_listing(
+            repo_root,
+            relative_path,
+            &["-c", "core.precomposeunicode=false"],
+        )?;
+        if !exact_listing
+            .split_terminator('\0')
+            .any(|path| Path::new(path) == relative_path)
+        {
+            return Ok(None);
+        }
+    }
+
+    let basename = git_path
+        .file_name()
+        .ok_or_else(|| miette::miette!("path has no file name: {}", git_path.display()))?;
+    Ok(Some(basename.to_string_lossy().into_owned()))
+}
+
+fn git_path_names_source(repo_root: &Path, git_path: &Path, relative_path: &Path) -> bool {
+    let mut joined_path = repo_root.to_path_buf();
+    for component in git_path.components() {
+        joined_path.push(component);
+        // A symlink can resolve to the source while referring to a different Git entry.
+        if !std::fs::symlink_metadata(&joined_path)
+            .is_ok_and(|metadata| !metadata.file_type().is_symlink())
+        {
+            return false;
+        }
+    }
+    std::fs::canonicalize(joined_path).is_ok_and(|path| path == repo_root.join(relative_path))
+}
+
+fn sandbox_upload_plan(local_path: &Path, git_ignore: bool) -> Result<SandboxUploadPlan> {
+    let metadata = std::fs::symlink_metadata(local_path).map_err(|err| {
+        if err.kind() == ErrorKind::NotFound {
+            miette::miette!("local path does not exist: {}", local_path.display())
+        } else {
+            miette::miette!(
+                "failed to inspect local upload path: {}",
+                local_path.display()
+            )
+        }
+    })?;
+
+    if !git_ignore || metadata.file_type().is_symlink() {
+        return Ok(SandboxUploadPlan::Regular);
+    }
+
+    let plan = git_filtered_upload_plan(local_path, metadata.is_file()).wrap_err_with(|| {
+        format!(
+            "Git filtering failed for {}; upload stopped.\nUse --no-git-ignore to upload intentionally without filtering",
+            local_path.display(),
+        )
+    })?;
+    if let SandboxUploadPlan::GitAware { files, .. } = &plan
+        && files.is_empty()
+    {
+        return Err(miette::miette!(
+            "Git filtering selected no files for {}; upload stopped.\nGit returned 0 uploadable paths: the source may be empty or all files may be ignored.\nUse --no-git-ignore to upload intentionally without filtering",
+            local_path.display(),
+        ));
+    }
+    Ok(plan)
+}
+
+fn git_filtered_upload_plan(local_path: &Path, is_file: bool) -> Result<SandboxUploadPlan> {
+    let canonical_path = std::fs::canonicalize(local_path)
+        .into_diagnostic()
+        .wrap_err("failed to canonicalize local upload path")?;
+    let Some(repo_root) = discover_git_repo_root(&canonical_path)? else {
+        eprintln!(
+            "Warning: {} is outside a Git work tree; uploading without Git filtering (.gitignore rules are not applied).",
+            local_path.display()
+        );
+        return Ok(SandboxUploadPlan::Regular);
+    };
+    let (base_dir, files) = git_sync_files_in_repo(&canonical_path, &repo_root, is_file)?;
+    if is_file && let Some(name) = files.first() {
+        // Git may normalize the basename to a spelling that names a different local file.
+        return Ok(SandboxUploadPlan::GitFilteredFile {
+            local_path: canonical_path,
+            git_basename: name.clone(),
+        });
+    }
+    Ok(SandboxUploadPlan::GitAware { base_dir, files })
+}
+
+/// Upload a local path to a sandbox.
+///
+/// Symlink sources, including dangling links, bypass Git-aware filtering so
+/// the tar upload preserves the link instead of dereferencing its target.
+pub async fn sandbox_upload(
+    server: &str,
+    name: &str,
+    local_path: &Path,
+    sandbox_path: Option<&str>,
+    git_ignore: bool,
+    tls: &TlsOptions,
+    workspace: &str,
+) -> Result<()> {
+    let upload_plan = sandbox_upload_plan(local_path, git_ignore)?;
+    let dest_display = sandbox_path.unwrap_or("~");
+    eprintln!(
+        "Uploading {} -> sandbox:{}",
+        local_path.display(),
+        dest_display
+    );
+
+    let uploaded_path = crate::ssh::sandbox_upload_planned(
+        upload_plan,
+        server,
+        name,
+        None,
+        local_path,
+        sandbox_path,
+        tls,
+        workspace,
+    )
+    .await?;
+
+    if let Some(path) = uploaded_path {
+        eprintln!("{} Upload complete: {path}", "✓".green().bold());
+    } else {
+        eprintln!("{} Upload complete", "✓".green().bold());
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Sandbox policy commands
 // ---------------------------------------------------------------------------
 
-/// Parse a duration string like "5m", "1h", "30s" into milliseconds.
-fn parse_duration_to_ms(s: &str) -> Result<i64> {
-    let s = s.trim();
-    if s.is_empty() {
-        return Err(miette::miette!("empty duration string"));
+pub fn sandbox_policy_lint(policy_path: &str) -> Result<()> {
+    let policy = openshell_policy::parse_sandbox_policy_file(Path::new(policy_path))?;
+    let size = policy.encoded_len();
+    if size > openshell_policy::MAX_AUTHORED_POLICY_SIZE {
+        miette::bail!(
+            "policy serialized size exceeds maximum ({size} > {})",
+            openshell_policy::MAX_AUTHORED_POLICY_SIZE
+        );
     }
-    let (num_str, unit) = s.split_at(s.len() - 1);
-    let num: i64 = num_str
-        .parse()
-        .map_err(|_| miette::miette!("invalid duration: {s} (expected e.g. 5m, 1h, 30s)"))?;
-    let multiplier = match unit {
-        "s" => 1_000,
-        "m" => 60_000,
-        "h" => 3_600_000,
-        _ => {
-            return Err(miette::miette!(
-                "unknown duration unit: {unit} (use s, m, or h)"
-            ));
+    let mut violations: Vec<String> = openshell_policy::find_endpoint_ambiguities(&policy)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let mut middlewares: Vec<_> = policy.network_middlewares.iter().collect();
+    middlewares.sort_by_key(|(name, _)| *name);
+    for (name, middleware) in middlewares {
+        if middleware.middleware.starts_with("openshell/")
+            && let Err(error) = openshell_supervisor_middleware_builtins::validate_config(
+                &middleware.middleware,
+                &middleware.config.clone().unwrap_or_default(),
+            )
+        {
+            violations.push(format!("middleware config '{name}' is invalid: {error}"));
         }
+    }
+    if let Err(error) = openshell_policy::validate_and_canonicalize_authored_policy(policy) {
+        violations.extend(error);
+    }
+    if !violations.is_empty() {
+        miette::bail!("policy is invalid:\n- {}", violations.join("\n- "));
+    }
+    println!("Policy is valid (offline): {policy_path}");
+    println!("Gateway checks for providers, external middleware, images and drivers are not run.");
+    Ok(())
+}
+
+pub async fn sandbox_policy_set_global(
+    server: &str,
+    policy_path: &str,
+    yes: bool,
+    wait: bool,
+    _timeout_secs: u64,
+    _workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    if wait {
+        return Err(miette::miette!(
+            "--wait is only supported for sandbox-scoped policy updates"
+        ));
+    }
+
+    confirm_global_setting_takeover("policy", yes)?;
+
+    let policy = load_sandbox_policy(Some(policy_path))?
+        .ok_or_else(|| miette::miette!("No policy loaded from {policy_path}"))?;
+
+    let mut client = grpc_client(server, tls).await?;
+    let response = client
+        .update_config(UpdateConfigRequest {
+            policy: Some(policy),
+            global: true,
+            ..Default::default()
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner();
+
+    eprintln!(
+        "{} Global policy configured (hash: {}, settings revision: {})",
+        "✓".green().bold(),
+        if response.policy_hash.len() >= 12 {
+            &response.policy_hash[..12]
+        } else {
+            &response.policy_hash
+        },
+        response.settings_revision,
+    );
+    Ok(())
+}
+
+pub async fn sandbox_settings_get(
+    server: &str,
+    name: &str,
+    json: bool,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let mut client = grpc_client(server, tls).await?;
+    let response = client
+        .get_sandbox_config(GetSandboxConfigRequest {
+            name: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+            ..Default::default()
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner();
+
+    if json {
+        let obj = settings_to_json_sandbox(name, workspace, &response);
+        println!("{}", serde_json::to_string_pretty(&obj).into_diagnostic()?);
+        return Ok(());
+    }
+
+    let policy_source = if response.policy_source == PolicySource::Global as i32 {
+        "global"
+    } else {
+        "sandbox"
     };
-    Ok(num * multiplier)
+
+    println!("Sandbox:       {name}");
+    println!("Config Rev:    {}", response.config_revision);
+    println!("Policy Source: {policy_source}");
+    println!("Policy Hash:   {}", response.policy_hash);
+
+    if response.settings.is_empty() {
+        println!("Settings:      No settings available.");
+        return Ok(());
+    }
+
+    println!("Settings:");
+    let mut keys: Vec<_> = response.settings.keys().cloned().collect();
+    keys.sort();
+    for key in keys {
+        if let Some(setting) = response.settings.get(&key) {
+            let scope = match SettingScope::try_from(setting.scope) {
+                Ok(SettingScope::Global) => "global",
+                Ok(SettingScope::Sandbox) => "sandbox",
+                _ => "unset",
+            };
+            println!(
+                "  {} = {} ({})",
+                key,
+                format_setting_value(setting.value.as_ref()),
+                scope
+            );
+        }
+    }
+
+    Ok(())
+}
+
+pub async fn gateway_settings_get(server: &str, json: bool, tls: &TlsOptions) -> Result<()> {
+    let mut client = grpc_client(server, tls).await?;
+    let response = client
+        .get_gateway_config(GetGatewayConfigRequest {})
+        .await
+        .into_diagnostic()?
+        .into_inner();
+
+    if json {
+        let obj = settings_to_json_global(&response);
+        println!("{}", serde_json::to_string_pretty(&obj).into_diagnostic()?);
+        return Ok(());
+    }
+
+    println!("Scope:         global");
+    println!("Settings Rev:  {}", response.settings_revision);
+
+    if response.settings.is_empty() {
+        println!("Settings:      No settings available.");
+        return Ok(());
+    }
+
+    println!("Settings:");
+    let mut keys: Vec<_> = response.settings.keys().cloned().collect();
+    keys.sort();
+    for key in keys {
+        if let Some(setting) = response.settings.get(&key) {
+            println!("  {} = {}", key, format_setting_value(Some(setting)));
+        }
+    }
+    Ok(())
+}
+
+fn settings_to_json_sandbox(
+    name: &str,
+    workspace: &str,
+    response: &GetSandboxConfigResponse,
+) -> serde_json::Value {
+    let policy_source = if response.policy_source == PolicySource::Global as i32 {
+        "global"
+    } else {
+        "sandbox"
+    };
+
+    let mut settings = serde_json::Map::new();
+    let mut keys: Vec<_> = response.settings.keys().cloned().collect();
+    keys.sort();
+    for key in keys {
+        if let Some(setting) = response.settings.get(&key) {
+            let scope = match SettingScope::try_from(setting.scope) {
+                Ok(SettingScope::Global) => "global",
+                Ok(SettingScope::Sandbox) => "sandbox",
+                _ => "unset",
+            };
+            settings.insert(
+                key,
+                serde_json::json!({
+                    "value": format_setting_value(setting.value.as_ref()),
+                    "scope": scope,
+                }),
+            );
+        }
+    }
+
+    serde_json::json!({
+        "sandbox": name,
+        "workspace": workspace,
+        "config_revision": response.config_revision,
+        "policy_source": policy_source,
+        "policy_hash": response.policy_hash,
+        "settings": settings,
+    })
+}
+
+fn settings_to_json_global(
+    response: &openshell_core::proto::GetGatewayConfigResponse,
+) -> serde_json::Value {
+    let mut settings = serde_json::Map::new();
+    let mut keys: Vec<_> = response.settings.keys().cloned().collect();
+    keys.sort();
+    for key in keys {
+        if let Some(setting) = response.settings.get(&key) {
+            settings.insert(key, serde_json::json!(format_setting_value(Some(setting))));
+        }
+    }
+
+    serde_json::json!({
+        "scope": "global",
+        "settings_revision": response.settings_revision,
+        "settings": settings,
+    })
+}
+
+pub async fn gateway_setting_set(
+    server: &str,
+    key: &str,
+    value: &str,
+    yes: bool,
+    _workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let setting_value = parse_cli_setting_value(key, value)?;
+    confirm_global_setting_takeover(key, yes)?;
+
+    let mut client = grpc_client(server, tls).await?;
+    let response = client
+        .update_config(UpdateConfigRequest {
+            setting_key: key.to_string(),
+            setting_value: Some(setting_value),
+            global: true,
+            ..Default::default()
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner();
+
+    println!(
+        "{} Set global setting {}={} (revision {})",
+        "✓".green().bold(),
+        key,
+        value,
+        response.settings_revision
+    );
+    Ok(())
+}
+
+pub async fn sandbox_setting_set(
+    server: &str,
+    name: &str,
+    key: &str,
+    value: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let setting_value = parse_cli_setting_value(key, value)?;
+
+    let mut client = grpc_client(server, tls).await?;
+    let response = client
+        .update_config(UpdateConfigRequest {
+            sandbox: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+            setting_key: key.to_string(),
+            setting_value: Some(setting_value),
+            ..Default::default()
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner();
+
+    println!(
+        "{} Set sandbox setting {}={} for {} (revision {})",
+        "✓".green().bold(),
+        key,
+        value,
+        name,
+        response.settings_revision
+    );
+    Ok(())
+}
+
+pub async fn gateway_setting_delete(
+    server: &str,
+    key: &str,
+    yes: bool,
+    _workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    confirm_global_setting_delete(key, yes)?;
+
+    let mut client = grpc_client(server, tls).await?;
+    let response = client
+        .update_config(UpdateConfigRequest {
+            setting_key: key.to_string(),
+            delete_setting: true,
+            global: true,
+            ..Default::default()
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner();
+
+    if response.deleted {
+        println!(
+            "{} Deleted global setting {} (revision {})",
+            "✓".green().bold(),
+            key,
+            response.settings_revision
+        );
+    } else {
+        println!("{} Global setting {} not found", "!".yellow(), key);
+    }
+    Ok(())
+}
+
+pub async fn sandbox_setting_delete(
+    server: &str,
+    name: &str,
+    key: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let mut client = grpc_client(server, tls).await?;
+    let response = client
+        .update_config(UpdateConfigRequest {
+            sandbox: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+            setting_key: key.to_string(),
+            delete_setting: true,
+            ..Default::default()
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner();
+
+    if response.deleted {
+        println!(
+            "{} Deleted sandbox setting {} for {} (revision {})",
+            "✓".green().bold(),
+            key,
+            name,
+            response.settings_revision
+        );
+    } else {
+        println!(
+            "{} Sandbox setting {} not found for {}",
+            "!".yellow(),
+            key,
+            name,
+        );
+    }
+    Ok(())
+}
+
+/// Replaces only the Cedar source of the current policy.
+///
+/// A Cedar policy file holds only Cedar source and its version. Everything
+/// else on a Cedar policy (Landlock, process identity, middleware, endpoint
+/// settings, and any field added later) is set through the policy API, and an
+/// update replaces the whole policy. Starting from the current policy keeps
+/// all of it by default. `provider_credential_rules` is gateway-managed and
+/// the gateway rejects it on an update, so it is cleared. Applies only when
+/// both policies are Cedar; a YAML file carries these sections itself, and the
+/// gateway rejects a change of format.
+fn keep_policy_api_configuration(policy: &mut SandboxPolicy, current: SandboxPolicy) {
+    if policy.cedar_policy.is_none() || current.cedar_policy.is_none() {
+        return;
+    }
+    let file = std::mem::replace(policy, current);
+    policy.version = file.version;
+    policy.cedar_policy = file.cedar_policy;
+    policy.provider_credential_rules.clear();
+}
+
+/// Resolves the current policy revision for `policy set`.
+///
+/// Without the current revision a Cedar update could silently drop its
+/// configuration, so the command fails. A missing sandbox, or a gateway without
+/// the RPC, has no configuration to keep, and the update reports the gateway's
+/// own error.
+fn current_policy_revision<T>(
+    result: std::result::Result<Option<T>, Status>,
+    is_cedar_update: bool,
+) -> Result<Option<T>> {
+    match result {
+        Ok(revision) => Ok(revision),
+        Err(status)
+            if is_cedar_update
+                && !matches!(status.code(), Code::NotFound | Code::Unimplemented) =>
+        {
+            Err(status).into_diagnostic()
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 pub async fn sandbox_policy_set(
@@ -3789,28 +6718,43 @@ pub async fn sandbox_policy_set(
     policy_path: &str,
     wait: bool,
     timeout_secs: u64,
+    workspace: &str,
     tls: &TlsOptions,
 ) -> Result<()> {
-    let policy = load_sandbox_policy(Some(policy_path))?
+    let mut policy = load_sandbox_policy(Some(policy_path))?
         .ok_or_else(|| miette::miette!("No policy loaded from {policy_path}"))?;
 
     let mut client = grpc_client(server, tls).await?;
 
-    // Get current version so we can detect no-ops.
-    let current_version = client
+    // Get the current revision to detect no-ops and, for a Cedar file, to
+    // keep the configuration the file cannot carry.
+    let current = client
         .get_sandbox_policy_status(GetSandboxPolicyStatusRequest {
-            name: name.to_string(),
+            sandbox: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
             version: 0,
+            global: false,
         })
-        .await
-        .ok()
-        .and_then(|r| r.into_inner().revision)
-        .map_or(0, |r| r.version);
+        .await;
+    let current = current_policy_revision(
+        current.map(|response| response.into_inner().revision),
+        policy.cedar_policy.is_some(),
+    )?;
+    let current_version = current.as_ref().map_or(0, |r| r.version);
+    if let Some(current_policy) = current.and_then(|r| r.policy) {
+        keep_policy_api_configuration(&mut policy, current_policy);
+    }
 
     let response = client
-        .update_sandbox_policy(UpdateSandboxPolicyRequest {
-            name: name.to_string(),
+        .update_config(UpdateConfigRequest {
+            sandbox: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
             policy: Some(policy),
+            ..Default::default()
         })
         .await
         .into_diagnostic()?;
@@ -3854,8 +6798,12 @@ pub async fn sandbox_policy_set(
 
         let status_resp = client
             .get_sandbox_policy_status(GetSandboxPolicyStatusRequest {
-                name: name.to_string(),
+                sandbox: name.to_string(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    workspace.to_string(),
+                )),
                 version: resp.version,
+                global: false,
             })
             .await
             .into_diagnostic()?;
@@ -3897,19 +6845,253 @@ pub async fn sandbox_policy_set(
     }
 }
 
+/// Preview or atomically submit explicitly scoped incremental policy operations.
+#[allow(clippy::too_many_arguments)]
+pub async fn sandbox_policy_update(
+    server: &str,
+    name: &str,
+    add_endpoints: &[String],
+    remove_endpoints: &[String],
+    add_deny: &[String],
+    add_allow: &[String],
+    remove_rules: &[String],
+    binaries: &[String],
+    rule_name: Option<&str>,
+    any_binary: bool,
+    endpoint_path: Option<&str>,
+    dry_run: bool,
+    wait: bool,
+    timeout_secs: u64,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    if dry_run && wait {
+        return Err(miette!("--wait cannot be combined with --dry-run"));
+    }
+
+    let plan = build_policy_update_plan(
+        add_endpoints,
+        remove_endpoints,
+        add_deny,
+        add_allow,
+        remove_rules,
+        binaries,
+        rule_name,
+        any_binary,
+        endpoint_path,
+    )?;
+
+    let mut client = grpc_client(server, tls).await?;
+    let current = client
+        .get_sandbox_config(GetSandboxConfigRequest {
+            name: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+            ..Default::default()
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner();
+
+    if current.policy_source == PolicySource::Global as i32 {
+        return Err(miette!(
+            "policy is managed globally; delete the global policy before using `openshell policy update`"
+        ));
+    }
+    if current.policy.as_ref().is_some_and(SandboxPolicy::is_cedar) {
+        return Err(miette!(
+            "incremental policy updates are not available for Cedar policies; edit the Cedar \
+             policy and replace it with `openshell policy set`"
+        ));
+    }
+
+    let merged = openshell_policy::merge_policy(
+        current.policy.clone().unwrap_or_default(),
+        &plan.preview_operations,
+    )
+    .map_err(|error| miette!("{error}"))?;
+
+    if dry_run {
+        eprintln!(
+            "{} Dry run preview for {} incremental policy operation(s)",
+            "✓".green().bold(),
+            plan.preview_operations.len()
+        );
+        print_policy_merge_warnings(&merged.warnings);
+        print_sandbox_policy(&merged.policy);
+        return Ok(());
+    }
+
+    let current_version = current.version;
+    let current_hash = current.policy_hash.clone();
+    let response = client
+        .update_config(UpdateConfigRequest {
+            sandbox: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+            merge_operations: plan.merge_operations,
+            ..Default::default()
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner();
+
+    print_policy_merge_warnings(&merged.warnings);
+
+    if response.version == current_version && response.policy_hash == current_hash {
+        eprintln!(
+            "{} Policy unchanged (version {}, hash: {})",
+            "·".dimmed(),
+            response.version,
+            short_hash(&response.policy_hash)
+        );
+        return Ok(());
+    }
+
+    eprintln!(
+        "{} Policy version {} submitted (hash: {})",
+        "✓".green().bold(),
+        response.version,
+        short_hash(&response.policy_hash)
+    );
+
+    if !wait {
+        return Ok(());
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        if Instant::now() > deadline {
+            eprintln!(
+                "{} Timeout waiting for policy version {} to load",
+                "✗".red().bold(),
+                response.version
+            );
+            std::process::exit(124);
+        }
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let status_resp = client
+            .get_sandbox_policy_status(GetSandboxPolicyStatusRequest {
+                sandbox: name.to_string(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    workspace.to_string(),
+                )),
+                version: response.version,
+                global: false,
+            })
+            .await
+            .into_diagnostic()?;
+
+        let inner = status_resp.into_inner();
+        if let Some(rev) = &inner.revision {
+            let status = PolicyStatus::try_from(rev.status).unwrap_or(PolicyStatus::Unspecified);
+            match status {
+                PolicyStatus::Loaded => {
+                    eprintln!(
+                        "{} Policy version {} loaded (active version: {})",
+                        "✓".green().bold(),
+                        rev.version,
+                        inner.active_version
+                    );
+                    return Ok(());
+                }
+                PolicyStatus::Failed => {
+                    eprintln!(
+                        "{} Policy version {} failed to load: {}",
+                        "✗".red().bold(),
+                        rev.version,
+                        rev.load_error
+                    );
+                    std::process::exit(1);
+                }
+                PolicyStatus::Superseded => {
+                    eprintln!(
+                        "{} Policy version {} was superseded (active version: {})",
+                        "⚠".yellow().bold(),
+                        rev.version,
+                        inner.active_version
+                    );
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 pub async fn sandbox_policy_get(
     server: &str,
     name: &str,
     version: u32,
-    full: bool,
+    view: PolicyGetView,
+    output: &str,
+    workspace: &str,
     tls: &TlsOptions,
 ) -> Result<()> {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    sandbox_policy_get_to_writer(
+        server,
+        name,
+        version,
+        view,
+        output,
+        workspace,
+        tls,
+        (&mut stdout, &mut stderr),
+    )
+    .await?;
+
+    {
+        let mut terminal_stdout = std::io::stdout().lock();
+        terminal_stdout.write_all(&stdout).into_diagnostic()?;
+    }
+    {
+        let mut terminal_stderr = std::io::stderr().lock();
+        terminal_stderr.write_all(&stderr).into_diagnostic()?;
+    }
+
+    Ok(())
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn sandbox_policy_get_to_writer<W, E>(
+    server: &str,
+    name: &str,
+    version: u32,
+    view: PolicyGetView,
+    output: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+    writers: (&mut W, &mut E),
+) -> Result<()>
+where
+    W: Write + Send,
+    E: Write + Send,
+{
+    if version == 0 {
+        return sandbox_policy_get_effective_to_writer(
+            server, name, view, output, workspace, tls, writers,
+        )
+        .await;
+    }
+
+    let (stdout, stderr) = writers;
     let mut client = grpc_client(server, tls).await?;
 
     let status_resp = client
         .get_sandbox_policy_status(GetSandboxPolicyStatusRequest {
-            name: name.to_string(),
+            sandbox: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
             version,
+            global: false,
         })
         .await
         .into_diagnostic()?;
@@ -3917,65 +7099,438 @@ pub async fn sandbox_policy_get(
     let inner = status_resp.into_inner();
     if let Some(rev) = inner.revision {
         let status = PolicyStatus::try_from(rev.status).unwrap_or(PolicyStatus::Unspecified);
+        match output {
+            "json" => {
+                let obj = policy_revision_to_json(
+                    "sandbox",
+                    Some(name),
+                    Some(inner.active_version),
+                    &rev,
+                    status,
+                    view,
+                )?;
+                writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::to_string_pretty(&obj).into_diagnostic()?
+                )
+                .into_diagnostic()?;
+                return Ok(());
+            }
+            "table" => {}
+            _ => return Err(miette!("unsupported output format: {output}")),
+        }
+
+        writeln!(stdout, "Version:      {}", rev.version).into_diagnostic()?;
+        writeln!(stdout, "Hash:         {}", rev.policy_hash).into_diagnostic()?;
+        writeln!(stdout, "Status:       {status:?}").into_diagnostic()?;
+        writeln!(stdout, "Active:       {}", inner.active_version).into_diagnostic()?;
+        if let Some(created_time) = rev.created_time.as_ref() {
+            writeln!(
+                stdout,
+                "Created:      {} ms",
+                proto_timestamp_ms(Some(created_time))
+            )
+            .into_diagnostic()?;
+        }
+        if let Some(loaded_time) = rev.loaded_time.as_ref() {
+            writeln!(
+                stdout,
+                "Loaded:       {} ms",
+                proto_timestamp_ms(Some(loaded_time))
+            )
+            .into_diagnostic()?;
+        }
+        if !rev.load_error.is_empty() {
+            writeln!(stdout, "Error:        {}", rev.load_error).into_diagnostic()?;
+        }
+
+        if view.includes_policy() {
+            if let Some(ref policy) = rev.policy {
+                writeln!(stdout, "---").into_diagnostic()?;
+                let policy = policy_for_view(policy, view);
+                let yaml_str = openshell_policy::serialize_sandbox_policy(policy.as_ref())
+                    .wrap_err("failed to serialize policy")?;
+                write!(stdout, "{yaml_str}").into_diagnostic()?;
+            } else {
+                writeln!(stderr, "Policy payload not available for this version")
+                    .into_diagnostic()?;
+            }
+        }
+    } else {
+        writeln!(stderr, "No policy history found for sandbox '{name}'").into_diagnostic()?;
+    }
+
+    Ok(())
+}
+
+async fn sandbox_policy_get_effective_to_writer<W, E>(
+    server: &str,
+    name: &str,
+    view: PolicyGetView,
+    output: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+    writers: (&mut W, &mut E),
+) -> Result<()>
+where
+    W: Write + Send,
+    E: Write + Send,
+{
+    let (stdout, _stderr) = writers;
+    let mut client = grpc_client(server, tls).await?;
+
+    let config = client
+        .get_sandbox_config(GetSandboxConfigRequest {
+            name: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+            ..Default::default()
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner();
+    let policy = config
+        .policy
+        .as_ref()
+        .ok_or_else(|| miette!("no active policy configured for sandbox '{name}'"))?;
+    let policy_source =
+        PolicySource::try_from(config.policy_source).unwrap_or(PolicySource::Sandbox);
+    let policy_source_label = match policy_source {
+        PolicySource::Global => "global",
+        PolicySource::Sandbox => "sandbox",
+        PolicySource::Unspecified => "unspecified",
+    };
+    let version = if policy_source == PolicySource::Global && config.global_policy_version > 0 {
+        config.global_policy_version
+    } else {
+        config.version
+    };
+
+    match output {
+        "json" => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("scope".to_string(), serde_json::json!("sandbox"));
+            obj.insert("sandbox".to_string(), serde_json::json!(name));
+            obj.insert("version".to_string(), serde_json::json!(version));
+            obj.insert("active_version".to_string(), serde_json::json!(version));
+            obj.insert("hash".to_string(), serde_json::json!(config.policy_hash));
+            obj.insert("status".to_string(), serde_json::json!("effective"));
+            obj.insert(
+                "config_revision".to_string(),
+                serde_json::json!(config.config_revision),
+            );
+            obj.insert(
+                "policy_source".to_string(),
+                serde_json::json!(policy_source_label),
+            );
+            if config.global_policy_version > 0 {
+                obj.insert(
+                    "global_policy_version".to_string(),
+                    serde_json::json!(config.global_policy_version),
+                );
+            }
+            if view.includes_policy() {
+                let policy = policy_for_view(policy, view);
+                obj.insert(
+                    "policy".to_string(),
+                    openshell_policy::sandbox_policy_to_json_value(policy.as_ref())?,
+                );
+            }
+            writeln!(
+                stdout,
+                "{}",
+                serde_json::to_string_pretty(&serde_json::Value::Object(obj)).into_diagnostic()?
+            )
+            .into_diagnostic()?;
+        }
+        "table" => {
+            writeln!(stdout, "Version:      {version}").into_diagnostic()?;
+            writeln!(stdout, "Hash:         {}", config.policy_hash).into_diagnostic()?;
+            writeln!(stdout, "Status:       Effective").into_diagnostic()?;
+            writeln!(stdout, "Source:       {policy_source_label}").into_diagnostic()?;
+            writeln!(stdout, "Config rev:   {}", config.config_revision).into_diagnostic()?;
+            if config.global_policy_version > 0 {
+                writeln!(stdout, "Global:       {}", config.global_policy_version)
+                    .into_diagnostic()?;
+            }
+            if view.includes_policy() {
+                writeln!(stdout, "---").into_diagnostic()?;
+                let policy = policy_for_view(policy, view);
+                let yaml_str = openshell_policy::serialize_sandbox_policy(policy.as_ref())
+                    .wrap_err("failed to serialize policy")?;
+                write!(stdout, "{yaml_str}").into_diagnostic()?;
+            }
+        }
+        _ => return Err(miette!("unsupported output format: {output}")),
+    }
+
+    Ok(())
+}
+
+pub async fn sandbox_policy_get_global(
+    server: &str,
+    version: u32,
+    view: PolicyGetView,
+    output: &str,
+    _workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let mut client = grpc_client(server, tls).await?;
+
+    let status_resp = client
+        .get_sandbox_policy_status(GetSandboxPolicyStatusRequest {
+            version,
+            global: true,
+            sandbox: String::new(),
+            workspace_scope: None,
+        })
+        .await
+        .into_diagnostic()?;
+
+    let inner = status_resp.into_inner();
+    if let Some(rev) = inner.revision {
+        let status = PolicyStatus::try_from(rev.status).unwrap_or(PolicyStatus::Unspecified);
+        match output {
+            "json" => {
+                let obj = policy_revision_to_json("global", None, None, &rev, status, view)?;
+                println!("{}", serde_json::to_string_pretty(&obj).into_diagnostic()?);
+                return Ok(());
+            }
+            "table" => {}
+            _ => return Err(miette!("unsupported output format: {output}")),
+        }
+
+        println!("Scope:        global");
         println!("Version:      {}", rev.version);
         println!("Hash:         {}", rev.policy_hash);
         println!("Status:       {status:?}");
-        println!("Active:       {}", inner.active_version);
-        if rev.created_at_ms > 0 {
-            println!("Created:      {} ms", rev.created_at_ms);
+        if let Some(created_time) = rev.created_time.as_ref() {
+            println!(
+                "Created:      {} ms",
+                proto_timestamp_ms(Some(created_time))
+            );
         }
-        if rev.loaded_at_ms > 0 {
-            println!("Loaded:       {} ms", rev.loaded_at_ms);
-        }
-        if !rev.load_error.is_empty() {
-            println!("Error:        {}", rev.load_error);
+        if let Some(loaded_time) = rev.loaded_time.as_ref() {
+            println!("Loaded:       {} ms", proto_timestamp_ms(Some(loaded_time)));
         }
 
-        if full {
+        if view.includes_policy() {
             if let Some(ref policy) = rev.policy {
                 println!("---");
-                let yaml_str = openshell_policy::serialize_sandbox_policy(policy)
-                    .wrap_err("failed to serialize policy to YAML")?;
+                let policy = policy_for_view(policy, view);
+                let yaml_str = openshell_policy::serialize_sandbox_policy(policy.as_ref())
+                    .wrap_err("failed to serialize policy")?;
                 print!("{yaml_str}");
             } else {
                 eprintln!("Policy payload not available for this version");
             }
         }
     } else {
-        eprintln!("No policy history found for sandbox '{name}'");
+        eprintln!("No global policy history found");
     }
 
     Ok(())
 }
 
+fn policy_status_json_name(status: PolicyStatus) -> &'static str {
+    match status {
+        PolicyStatus::Unspecified => "unspecified",
+        PolicyStatus::Pending => "pending",
+        PolicyStatus::Loaded => "loaded",
+        PolicyStatus::Failed => "failed",
+        PolicyStatus::Superseded => "superseded",
+    }
+}
+
+fn policy_revision_to_json(
+    scope: &str,
+    sandbox: Option<&str>,
+    active_version: Option<u32>,
+    rev: &openshell_core::proto::SandboxPolicyRevision,
+    status: PolicyStatus,
+    view: PolicyGetView,
+) -> Result<serde_json::Value> {
+    let mut obj = serde_json::Map::new();
+    obj.insert("scope".to_string(), serde_json::json!(scope));
+    if let Some(sandbox) = sandbox {
+        obj.insert("sandbox".to_string(), serde_json::json!(sandbox));
+    }
+    obj.insert("version".to_string(), serde_json::json!(rev.version));
+    obj.insert("hash".to_string(), serde_json::json!(rev.policy_hash));
+    obj.insert(
+        "status".to_string(),
+        serde_json::json!(policy_status_json_name(status)),
+    );
+    if let Some(active_version) = active_version {
+        obj.insert(
+            "active_version".to_string(),
+            serde_json::json!(active_version),
+        );
+    }
+    if rev.created_time.is_some() {
+        obj.insert(
+            "created_at_ms".to_string(),
+            serde_json::json!(proto_timestamp_ms(rev.created_time.as_ref())),
+        );
+    }
+    if rev.loaded_time.is_some() {
+        obj.insert(
+            "loaded_at_ms".to_string(),
+            serde_json::json!(proto_timestamp_ms(rev.loaded_time.as_ref())),
+        );
+    }
+    if !rev.load_error.is_empty() {
+        obj.insert("load_error".to_string(), serde_json::json!(rev.load_error));
+    }
+    if !rev.provenance.is_empty() {
+        obj.insert("provenance".to_string(), serde_json::json!(rev.provenance));
+    }
+    if view.includes_policy() {
+        let policy = match rev.policy.as_ref() {
+            Some(policy) => {
+                let policy = policy_for_view(policy, view);
+                openshell_policy::sandbox_policy_to_json_value(policy.as_ref())?
+            }
+            None => serde_json::Value::Null,
+        };
+        obj.insert("policy".to_string(), policy);
+    }
+    Ok(serde_json::Value::Object(obj))
+}
+
+fn policy_for_view(policy: &SandboxPolicy, view: PolicyGetView) -> Cow<'_, SandboxPolicy> {
+    if view != PolicyGetView::Base {
+        return Cow::Borrowed(policy);
+    }
+
+    let mut base_policy = policy.clone();
+    openshell_policy::strip_provider_rule_names(&mut base_policy);
+    Cow::Owned(base_policy)
+}
+
 pub async fn sandbox_policy_list(
     server: &str,
     name: &str,
-    limit: u32,
+    page_size: i32,
+    page_token: &str,
+    output: &str,
+    workspace: &str,
     tls: &TlsOptions,
 ) -> Result<()> {
     let mut client = grpc_client(server, tls).await?;
 
     let resp = client
         .list_sandbox_policies(ListSandboxPoliciesRequest {
-            name: name.to_string(),
-            limit,
-            offset: 0,
+            sandbox: name.to_string(),
+            page_size,
+            page_token: page_token.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+            global: false,
         })
         .await
         .into_diagnostic()?;
 
-    let revisions = resp.into_inner().revisions;
+    let resp = resp.into_inner();
+    let next_page_token = resp.next_page_token;
+    let revisions = resp.revisions;
+    let structured = policy_revision_list_json("sandbox", Some(name), &revisions)?;
+    if crate::output::print_paginated_output_collection(
+        output,
+        "revisions",
+        &structured,
+        &next_page_token,
+        Clone::clone,
+    )? {
+        return Ok(());
+    }
+    crate::output::print_next_page_token(&next_page_token);
+
     if revisions.is_empty() {
         eprintln!("No policy history found for sandbox '{name}'");
         return Ok(());
     }
 
+    print_policy_revision_table(&revisions);
+    Ok(())
+}
+
+pub async fn sandbox_policy_list_global(
+    server: &str,
+    page_size: i32,
+    page_token: &str,
+    output: &str,
+    _workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let mut client = grpc_client(server, tls).await?;
+
+    let resp = client
+        .list_sandbox_policies(ListSandboxPoliciesRequest {
+            page_size,
+            page_token: page_token.to_string(),
+            global: true,
+            sandbox: String::new(),
+            workspace_scope: None,
+        })
+        .await
+        .into_diagnostic()?;
+
+    let resp = resp.into_inner();
+    let next_page_token = resp.next_page_token;
+    let revisions = resp.revisions;
+    let structured = policy_revision_list_json("global", None, &revisions)?;
+    if crate::output::print_paginated_output_collection(
+        output,
+        "revisions",
+        &structured,
+        &next_page_token,
+        Clone::clone,
+    )? {
+        return Ok(());
+    }
+    crate::output::print_next_page_token(&next_page_token);
+
+    if revisions.is_empty() {
+        eprintln!("No global policy history found");
+        return Ok(());
+    }
+
+    print_policy_revision_table(&revisions);
+    Ok(())
+}
+
+fn policy_revision_list_json(
+    scope: &str,
+    sandbox: Option<&str>,
+    revisions: &[openshell_core::proto::SandboxPolicyRevision],
+) -> Result<Vec<serde_json::Value>> {
+    revisions
+        .iter()
+        .map(|revision| {
+            let status =
+                PolicyStatus::try_from(revision.status).unwrap_or(PolicyStatus::Unspecified);
+            policy_revision_to_json(
+                scope,
+                sandbox,
+                None,
+                revision,
+                status,
+                PolicyGetView::Metadata,
+            )
+        })
+        .collect()
+}
+
+fn print_policy_revision_table(revisions: &[openshell_core::proto::SandboxPolicyRevision]) {
     println!(
         "{:<8} {:<14} {:<12} {:<24} ERROR",
         "VERSION", "HASH", "STATUS", "CREATED"
     );
-    for rev in &revisions {
+    for rev in revisions {
         let status = PolicyStatus::try_from(rev.status).unwrap_or(PolicyStatus::Unspecified);
         let hash_short = if rev.policy_hash.len() >= 12 {
             &rev.policy_hash[..12]
@@ -3983,7 +7538,7 @@ pub async fn sandbox_policy_list(
             &rev.policy_hash
         };
         let error_short = if rev.load_error.len() > 40 {
-            format!("{}...", &rev.load_error[..40])
+            truncate_status_field(&rev.load_error, 40)
         } else {
             rev.load_error.clone()
         };
@@ -3992,18 +7547,17 @@ pub async fn sandbox_policy_list(
             rev.version,
             hash_short,
             format!("{status:?}"),
-            rev.created_at_ms,
+            proto_timestamp_ms(rev.created_time.as_ref()),
             error_short,
         );
     }
-
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Sandbox logs command
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)] // user-facing CLI command
 pub async fn sandbox_logs(
     server: &str,
     name: &str,
@@ -4012,20 +7566,10 @@ pub async fn sandbox_logs(
     since: Option<&str>,
     sources: &[String],
     level: &str,
+    workspace: &str,
     tls: &TlsOptions,
 ) -> Result<()> {
     let mut client = grpc_client(server, tls).await?;
-
-    // Resolve sandbox name to id.
-    let sandbox = client
-        .get_sandbox(GetSandboxRequest {
-            name: name.to_string(),
-        })
-        .await
-        .into_diagnostic()?
-        .into_inner()
-        .sandbox
-        .ok_or_else(|| miette::miette!("sandbox not found"))?;
 
     // Normalize "all" to empty list (server treats empty as "no filter").
     let source_filter: Vec<String> = sources
@@ -4052,16 +7596,21 @@ pub async fn sandbox_logs(
         // Streaming mode: use WatchSandbox.
         let mut stream = client
             .watch_sandbox(WatchSandboxRequest {
-                id: sandbox.id.clone(),
+                sandbox: name.to_string(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    workspace.to_string(),
+                )),
                 follow_status: false,
                 follow_logs: true,
                 follow_events: false,
                 log_tail_lines: lines,
                 event_tail: 0,
                 stop_on_terminal: false,
-                log_since_ms: since_ms,
+                since_time: openshell_core::time::optional_timestamp_from_legacy_millis(since_ms)
+                    .into_diagnostic()?,
                 log_sources: source_filter,
                 log_min_level: level.to_uppercase(),
+                resume_after_cursor: String::new(),
             })
             .await
             .into_diagnostic()?
@@ -4079,9 +7628,13 @@ pub async fn sandbox_logs(
         // One-shot mode: use GetSandboxLogs.
         let resp = client
             .get_sandbox_logs(GetSandboxLogsRequest {
-                sandbox_id: sandbox.id.clone(),
+                sandbox: name.to_string(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    workspace.to_string(),
+                )),
                 lines,
-                since_ms,
+                since_time: openshell_core::time::optional_timestamp_from_legacy_millis(since_ms)
+                    .into_diagnostic()?,
                 sources: source_filter,
                 min_level: level.to_uppercase(),
             })
@@ -4106,18 +7659,23 @@ pub async fn sandbox_logs(
 }
 
 fn print_log_line(log: &openshell_core::proto::SandboxLogLine) {
+    println!("{}", format_log_line(log));
+}
+
+fn format_log_line(log: &openshell_core::proto::SandboxLogLine) -> String {
     let source = if log.source.is_empty() {
         "gateway"
     } else {
         &log.source
     };
-    let secs = log.timestamp_ms / 1000;
-    let millis = log.timestamp_ms % 1000;
+    let timestamp_ms = proto_timestamp_ms(log.event_time.as_ref());
+    let secs = timestamp_ms / 1000;
+    let millis = timestamp_ms % 1000;
     if log.fields.is_empty() {
-        println!(
+        format!(
             "[{secs}.{millis:03}] [{source:<7}] [{:<5}] [{}] {}",
             log.level, log.target, log.message
-        );
+        )
     } else {
         let mut fields_str = String::new();
         let mut entries: Vec<_> = log.fields.iter().collect();
@@ -4130,10 +7688,10 @@ fn print_log_line(log: &openshell_core::proto::SandboxLogLine) {
             fields_str.push('=');
             fields_str.push_str(v);
         }
-        println!(
+        format!(
             "[{secs}.{millis:03}] [{source:<7}] [{:<5}] [{}] {} {}",
             log.level, log.target, log.message, fields_str
-        );
+        )
     }
 }
 
@@ -4146,13 +7704,17 @@ pub async fn sandbox_draft_get(
     server: &str,
     name: &str,
     status_filter: Option<&str>,
+    workspace: &str,
     tls: &TlsOptions,
 ) -> Result<()> {
     let mut client = grpc_client(server, tls).await?;
 
     let response = client
         .get_draft_policy(GetDraftPolicyRequest {
-            name: name.to_string(),
+            sandbox: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
             status_filter: status_filter.unwrap_or("").to_string(),
         })
         .await
@@ -4202,6 +7764,28 @@ pub async fn sandbox_draft_get(
                 chunk.security_notes.yellow()
             );
         }
+        if !chunk.validation_result.is_empty() {
+            println!(
+                "  {} {}",
+                "Prover:".dimmed(),
+                chunk.validation_result.cyan()
+            );
+        }
+        if !chunk.application_error.is_empty() {
+            println!(
+                "  {} {}",
+                "Application:".dimmed(),
+                chunk.application_error.red()
+            );
+        }
+        if !chunk.candidate_effective_policy_hash.is_empty() {
+            println!(
+                "  {} {}",
+                "Candidate:".dimmed(),
+                &chunk.candidate_effective_policy_hash
+                    [..12.min(chunk.candidate_effective_policy_hash.len())]
+            );
+        }
 
         if let Some(ref rule) = chunk.proposed_rule {
             println!("  {} {}", "Endpoints:".dimmed(), format_endpoints(rule));
@@ -4216,8 +7800,8 @@ pub async fn sandbox_draft_get(
                 "  {} {} (first seen {}, last seen {})",
                 "Hits:".dimmed(),
                 chunk.hit_count,
-                format_epoch_ms(chunk.first_seen_ms),
-                format_epoch_ms(chunk.last_seen_ms),
+                format_epoch_ms(proto_timestamp_ms(chunk.first_seen_time.as_ref())),
+                format_epoch_ms(proto_timestamp_ms(chunk.last_seen_time.as_ref())),
             );
         }
         println!();
@@ -4231,17 +7815,39 @@ pub async fn sandbox_draft_approve(
     server: &str,
     name: &str,
     chunk_id: &str,
+    workspace: &str,
     tls: &TlsOptions,
 ) -> Result<()> {
     let mut client = grpc_client(server, tls).await?;
+    let review_token = client
+        .get_draft_policy(GetDraftPolicyRequest {
+            sandbox: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+            status_filter: String::new(),
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner()
+        .chunks
+        .into_iter()
+        .find(|chunk| chunk.id == chunk_id)
+        .ok_or_else(|| miette::miette!("draft chunk '{chunk_id}' not found"))?
+        .review_token;
 
     let response = client
         .approve_draft_chunk(ApproveDraftChunkRequest {
-            name: name.to_string(),
+            request_id: String::new(),
+            sandbox: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
             chunk_id: chunk_id.to_string(),
+            review_token,
         })
         .await
-        .into_diagnostic()?;
+        .map_err(|status| draft_approval_error(status, name))?;
 
     let inner = response.into_inner();
     println!(
@@ -4254,19 +7860,41 @@ pub async fn sandbox_draft_approve(
     Ok(())
 }
 
+/// Explain an approval the gateway refused because the proposal's evaluation
+/// changed after it was fetched. The gateway has already stored the refreshed
+/// evaluation, so the reviewer needs to look at it before approving again.
+fn draft_approval_error(status: Status, name: &str) -> miette::Report {
+    if status.code() == Code::FailedPrecondition
+        && status.message().contains("refetch and review again")
+    {
+        return miette::miette!(
+            help = format!(
+                "review it with `openshell rule get {name} --status pending`, then approve again"
+            ),
+            "the sandbox policy or its inputs changed after this rule was fetched, so the gateway re-evaluated it"
+        );
+    }
+    miette::Report::from_err(status)
+}
+
 /// Reject a network rule.
 pub async fn sandbox_draft_reject(
     server: &str,
     name: &str,
     chunk_id: &str,
     reason: &str,
+    workspace: &str,
     tls: &TlsOptions,
 ) -> Result<()> {
     let mut client = grpc_client(server, tls).await?;
 
     client
         .reject_draft_chunk(RejectDraftChunkRequest {
-            name: name.to_string(),
+            request_id: String::new(),
+            sandbox: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
             chunk_id: chunk_id.to_string(),
             reason: reason.to_string(),
         })
@@ -4283,17 +7911,41 @@ pub async fn sandbox_draft_approve_all(
     server: &str,
     name: &str,
     include_security_flagged: bool,
+    workspace: &str,
     tls: &TlsOptions,
 ) -> Result<()> {
     let mut client = grpc_client(server, tls).await?;
+    let approvals = client
+        .get_draft_policy(GetDraftPolicyRequest {
+            sandbox: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+            status_filter: "pending".to_string(),
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner()
+        .chunks
+        .into_iter()
+        .map(|chunk| openshell_core::proto::DraftChunkApproval {
+            chunk_id: chunk.id,
+            review_token: chunk.review_token,
+        })
+        .collect();
 
     let response = client
         .approve_all_draft_chunks(ApproveAllDraftChunksRequest {
-            name: name.to_string(),
+            request_id: String::new(),
+            sandbox: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
             include_security_flagged,
+            approvals,
         })
         .await
-        .into_diagnostic()?;
+        .map_err(|status| draft_approval_error(status, name))?;
 
     let inner = response.into_inner();
     println!(
@@ -4308,12 +7960,21 @@ pub async fn sandbox_draft_approve_all(
 }
 
 /// Clear all pending network rules.
-pub async fn sandbox_draft_clear(server: &str, name: &str, tls: &TlsOptions) -> Result<()> {
+pub async fn sandbox_draft_clear(
+    server: &str,
+    name: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
     let mut client = grpc_client(server, tls).await?;
 
     let response = client
         .clear_draft_chunks(ClearDraftChunksRequest {
-            name: name.to_string(),
+            request_id: String::new(),
+            sandbox: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
         })
         .await
         .into_diagnostic()?;
@@ -4329,12 +7990,20 @@ pub async fn sandbox_draft_clear(server: &str, name: &str, tls: &TlsOptions) -> 
 }
 
 /// Show network rule history.
-pub async fn sandbox_draft_history(server: &str, name: &str, tls: &TlsOptions) -> Result<()> {
+pub async fn sandbox_draft_history(
+    server: &str,
+    name: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
     let mut client = grpc_client(server, tls).await?;
 
     let response = client
         .get_draft_history(GetDraftHistoryRequest {
-            name: name.to_string(),
+            sandbox: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
         })
         .await
         .into_diagnostic()?;
@@ -4359,7 +8028,7 @@ pub async fn sandbox_draft_history(server: &str, name: &str, tls: &TlsOptions) -
 
         println!(
             "  {} {} [{}] {}",
-            format_timestamp_ms(entry.timestamp_ms).dimmed(),
+            format_optional_epoch_ms(proto_timestamp_ms(entry.event_time.as_ref())).dimmed(),
             event_colored,
             entry.chunk_id.get(..8).unwrap_or(&entry.chunk_id),
             entry.description,
@@ -4373,117 +8042,687 @@ pub async fn sandbox_draft_history(server: &str, name: &str, tls: &TlsOptions) -
 fn format_endpoints(rule: &openshell_core::proto::NetworkPolicyRule) -> String {
     rule.endpoints
         .iter()
-        .map(|e| {
-            if e.port > 0 {
-                format!("{}:{}", e.host, e.port)
-            } else {
-                e.host.clone()
-            }
-        })
+        .map(format_endpoint)
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-/// Format a millisecond timestamp into a readable string.
-fn format_timestamp_ms(ms: i64) -> String {
-    if ms <= 0 {
-        return "-".to_string();
-    }
-    let secs = ms / 1000;
-    let mins = (secs / 60) % 60;
-    let hours = (secs / 3600) % 24;
-    let days = secs / 86400;
-    if days > 0 {
-        format!("{days}d {hours:02}:{mins:02}")
+/// Render an endpoint as `host:port [layer, …allows…, …denies…]` so a reader
+/// can tell L4-only access apart from a method/path-scoped L7 grant. The L7
+/// fields (`protocol: rest`, `rules`, `access`) materially change what gets
+/// allowed; surfacing them in the default text output is what makes
+/// `openshell rule get` useful for approval review.
+fn format_endpoint(endpoint: &openshell_core::proto::NetworkEndpoint) -> String {
+    let host_port = if endpoint.port > 0 {
+        format!("{}:{}", endpoint.host, endpoint.port)
     } else {
-        format!("{hours:02}:{mins:02}")
+        endpoint.host.clone()
+    };
+
+    let mut tags: Vec<String> = Vec::new();
+    let layer_tag = if endpoint.protocol.eq_ignore_ascii_case("rest") {
+        "L7 rest"
+    } else if endpoint.protocol.is_empty() {
+        "L4"
+    } else {
+        endpoint.protocol.as_str()
+    };
+    if endpoint.protocol.is_empty() || endpoint.protocol.eq_ignore_ascii_case("tcp") {
+        return format!("{host_port} [{layer_tag}, no HTTP method/path filter]");
     }
+    tags.push(layer_tag.to_string());
+
+    if endpoint.access != 0 {
+        tags.push(format!(
+            "access={}",
+            openshell_policy::network_access_preset_to_str(endpoint.access).unwrap_or("unknown")
+        ));
+    }
+
+    for r in &endpoint.rules {
+        if let Some(allow) = &r.allow {
+            let method = non_empty_or(&allow.method, "*");
+            let path = non_empty_or(&allow.path, "*");
+            tags.push(format!("allow {method} {path}"));
+        }
+    }
+    for r in &endpoint.deny_rules {
+        let method = non_empty_or(&r.method, "*");
+        let path = non_empty_or(&r.path, "*");
+        tags.push(format!("deny {method} {path}"));
+    }
+
+    format!("{host_port} [{}]", tags.join(", "))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        GatewayControlTarget, TlsOptions, format_gateway_select_header,
-        format_gateway_select_items, gateway_auth_label, gateway_select_with, gateway_type_label,
-        git_sync_files, http_health_check, image_requests_gpu, inferred_provider_type,
-        parse_credential_pairs, provisioning_timeout_message, ready_false_condition_message,
-        resolve_gateway_control_target_from, sandbox_should_persist, source_requests_gpu,
+        CreateAttemptPlan, CreateRetry, ForwardTcpConnectionError, MAX_CREATE_RETRY_TIMEOUT_SECS,
+        PolicyGetView, ProvisioningStep, build_sandbox_resource_limits, create_retry_annotation,
+        deadline_after, format_endpoint, format_log_line, forward_requires_session_token,
+        git_sync_files, has_main_process_result, parse_cli_setting_value,
+        parse_credential_expiry_cli_value, parse_driver_config_json, parse_env_from_pairs,
+        parse_secret_material_env_pairs, policy_revision_list_json, policy_revision_to_json,
+        proto_execution_timeout, provisioning_blocker_message, provisioning_timeout_message,
+        relay_local_socket, resolve_create_retry_timeout, resolve_from,
+        rootfs_tar_sources_supported_for_gateway, sandbox_should_persist, sandbox_upload_plan,
+        service_endpoint_to_json, service_status_error, service_url_for_gateway,
+        workspace_member_to_json,
     };
+    use openshell_core::proto::TcpForwardFrame;
+
+    /// A Cedar policy with every field the policy API sets alongside it.
+    fn configured_cedar_policy(source: &str) -> SandboxPolicy {
+        use openshell_core::proto::{
+            CedarPolicy, LandlockPolicy, NetworkEndpoint, NetworkMiddlewareConfig,
+            NetworkPolicyRule, ProcessPolicy,
+        };
+
+        SandboxPolicy {
+            version: 1,
+            cedar_policy: Some(CedarPolicy {
+                source: source.to_string(),
+            }),
+            landlock: Some(LandlockPolicy {
+                compatibility: "hard_requirement".to_string(),
+            }),
+            process: Some(ProcessPolicy {
+                run_as_user: "sandbox".to_string(),
+                run_as_group: "sandbox".to_string(),
+            }),
+            network_middlewares: [(
+                "redact".to_string(),
+                NetworkMiddlewareConfig {
+                    middleware: "openshell/regex".to_string(),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            provider_credential_rules: [("gateway".to_string(), NetworkPolicyRule::default())]
+                .into(),
+            endpoint_settings: vec![NetworkEndpoint {
+                host: "api.example.com".to_string(),
+                port: 443,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cedar_policy_set_keeps_policy_api_configuration() {
+        use super::keep_policy_api_configuration;
+
+        let current = configured_cedar_policy("permit (principal, action, resource);");
+        let mut update = openshell_policy::cedar_sandbox_policy(
+            "forbid (principal, action, resource);".to_string(),
+        )
+        .expect("Cedar policy builds");
+        keep_policy_api_configuration(&mut update, current.clone());
+
+        assert_eq!(
+            update
+                .cedar_policy
+                .as_ref()
+                .map(|policy| policy.source.as_str()),
+            Some("forbid (principal, action, resource);"),
+            "the new source replaces the old"
+        );
+        assert_eq!(update.landlock, current.landlock);
+        assert_eq!(update.process, current.process);
+        assert_eq!(update.network_middlewares, current.network_middlewares);
+        assert_eq!(update.endpoint_settings, current.endpoint_settings);
+        assert!(update.provider_credential_rules.is_empty());
+    }
+
+    #[test]
+    fn cedar_policy_set_fails_when_the_current_policy_cannot_be_read() {
+        use super::current_policy_revision;
+        use tonic::{Code, Status};
+
+        let unavailable = || Err::<Option<()>, _>(Status::new(Code::Unavailable, "down"));
+        assert!(current_policy_revision(unavailable(), true).is_err());
+        // A YAML update replaces the whole policy, so it proceeds.
+        assert_eq!(current_policy_revision(unavailable(), false).unwrap(), None);
+        for code in [Code::NotFound, Code::Unimplemented] {
+            let result = Err::<Option<()>, _>(Status::new(code, "x"));
+            assert_eq!(current_policy_revision(result, true).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn yaml_policy_set_replaces_the_whole_policy() {
+        use super::keep_policy_api_configuration;
+
+        // A YAML file carries these sections itself, so an update replaces
+        // them, and a Cedar update never takes them from a YAML policy.
+        let yaml = SandboxPolicy {
+            version: 1,
+            ..Default::default()
+        };
+        let mut update = yaml.clone();
+        keep_policy_api_configuration(
+            &mut update,
+            configured_cedar_policy("permit (principal, action, resource);"),
+        );
+        assert_eq!(update, yaml);
+
+        let mut update =
+            openshell_policy::cedar_sandbox_policy(String::new()).expect("Cedar policy builds");
+        let expected = update.clone();
+        keep_policy_api_configuration(&mut update, yaml);
+        assert_eq!(update, expected);
+    }
+
+    #[test]
+    fn the_parent_column_shows_deleted_only_when_the_parent_is_gone() {
+        use super::parent_column_label;
+        use tonic::Code;
+
+        let parent = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: "lead-id".to_string(),
+        };
+        assert_eq!(parent_column_label(&parent, Ok(Some("lead-id"))), "lead");
+        // A new root under the old name is not this child's parent.
+        assert_eq!(
+            parent_column_label(&parent, Ok(Some("new-id"))),
+            "deleted (lead-id)"
+        );
+        assert_eq!(
+            parent_column_label(&parent, Err(Code::NotFound)),
+            "deleted (lead-id)"
+        );
+        assert_eq!(parent_column_label(&parent, Err(Code::Unavailable)), "lead");
+        assert_eq!(
+            parent_column_label(&parent, Err(Code::PermissionDenied)),
+            "lead"
+        );
+    }
+
+    #[test]
+    fn sandbox_json_includes_the_parent() {
+        use openshell_core::proto::{Sandbox, SandboxParent};
+
+        let root = Sandbox::default();
+        assert!(super::sandbox_to_json(&root)["parent"].is_null());
+
+        let child = Sandbox {
+            parent: Some(SandboxParent {
+                name: "lead".to_string(),
+                id: "lead-id".to_string(),
+            }),
+            ..Default::default()
+        };
+        let json = super::sandbox_to_json(&child);
+        assert_eq!(json["parent"]["name"], "lead");
+        assert_eq!(json["parent"]["id"], "lead-id");
+    }
+
+    #[test]
+    fn a_child_create_ignores_the_policy_env_var_with_a_note() {
+        use super::{IGNORED_POLICY_ENV_NOTE, create_request_policy};
+
+        // The path does not exist, so any attempt to read it fails.
+        let missing = "/nonexistent/openshell-policy.yaml";
+        let (policy, note) = create_request_policy(Some("lead"), None, Some(missing))
+            .expect("a child create never reads the env policy");
+        assert!(policy.is_none());
+        assert_eq!(note, Some(IGNORED_POLICY_ENV_NOTE));
+
+        assert!(create_request_policy(None, None, Some(missing)).is_err());
+        assert_eq!(
+            create_request_policy(Some("lead"), None, None).unwrap().1,
+            None
+        );
+    }
+
+    #[test]
+    fn a_child_create_sends_each_provider_once() {
+        let names = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            super::child_provider_names(&names(&["github", "slack", "github"])),
+            names(&["github", "slack"])
+        );
+    }
+
+    #[test]
+    fn lifecycle_wait_fails_fast_on_phases_that_block_the_target() {
+        use super::lifecycle_phase_blocks_target;
+        use openshell_core::proto::SandboxPhase;
+
+        assert!(lifecycle_phase_blocks_target(
+            SandboxPhase::Ready,
+            SandboxPhase::Suspended
+        ));
+        assert!(lifecycle_phase_blocks_target(
+            SandboxPhase::Ready,
+            SandboxPhase::Suspending
+        ));
+        assert!(!lifecycle_phase_blocks_target(
+            SandboxPhase::Ready,
+            SandboxPhase::Starting
+        ));
+        assert!(lifecycle_phase_blocks_target(
+            SandboxPhase::Suspended,
+            SandboxPhase::Stopped
+        ));
+        assert!(lifecycle_phase_blocks_target(
+            SandboxPhase::Suspended,
+            SandboxPhase::Ready
+        ));
+        assert!(!lifecycle_phase_blocks_target(
+            SandboxPhase::Suspended,
+            SandboxPhase::Suspending
+        ));
+        assert!(!lifecycle_phase_blocks_target(
+            SandboxPhase::Stopped,
+            SandboxPhase::Suspended
+        ));
+    }
+
+    #[test]
+    fn draft_approval_error_explains_refreshed_evaluation() {
+        use super::draft_approval_error;
+        use tonic::Status;
+
+        let refreshed = draft_approval_error(
+            Status::failed_precondition(
+                "proposal inputs changed; evaluation refreshed, refetch and review again",
+            ),
+            "my-agent",
+        );
+        assert!(refreshed.to_string().contains("re-evaluated"));
+        let help = refreshed.help().expect("help text").to_string();
+        assert!(help.contains("openshell rule get my-agent --status pending"));
+
+        let other = draft_approval_error(Status::not_found("chunk not found"), "my-agent");
+        assert!(other.to_string().contains("chunk not found"));
+        assert!(other.help().is_none());
+    }
+
+    #[test]
+    fn zero_exec_timeout_is_omitted() {
+        assert!(proto_execution_timeout(0).unwrap().is_none());
+        assert_eq!(
+            proto_execution_timeout(30).unwrap().unwrap(),
+            prost_types::Duration {
+                seconds: 30,
+                nanos: 0,
+            }
+        );
+    }
+
+    fn mutation_lock_timeout(delay: Duration) -> Status {
+        openshell_core::rpc_error::unavailable(
+            openshell_core::rpc_error::MUTATION_LOCK_TIMEOUT,
+            "gateway busy",
+            delay,
+        )
+    }
+
+    #[test]
+    fn create_retry_sleeps_between_the_server_floor_and_the_jitter_bound() {
+        let retry = CreateRetry::new(Duration::from_mins(1), 7);
+        let delay = Duration::from_millis(200);
+        for attempts_made in 1..=4 {
+            let floor = delay * (1 << (attempts_made - 1));
+            let CreateAttemptPlan::Sleep(sleep) =
+                retry.plan_create(&mutation_lock_timeout(delay), attempts_made, Duration::ZERO)
+            else {
+                panic!("a lock timeout inside the budget must retry");
+            };
+            assert!(sleep >= floor, "the floor must not be undercut: {sleep:?}");
+            assert!(
+                sleep <= floor + floor / 2,
+                "jitter is capped at half the delay: {sleep:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_retry_stops_at_the_attempt_cap() {
+        let retry = CreateRetry::new(Duration::from_mins(1), 7);
+        let status = mutation_lock_timeout(Duration::from_millis(1));
+        assert!(matches!(
+            retry.plan_create(
+                &status,
+                openshell_core::create_retry::MAX_CREATE_ATTEMPTS - 1,
+                Duration::ZERO
+            ),
+            CreateAttemptPlan::Sleep(_)
+        ));
+        assert_eq!(
+            retry.plan_create(
+                &status,
+                openshell_core::create_retry::MAX_CREATE_ATTEMPTS,
+                Duration::ZERO
+            ),
+            CreateAttemptPlan::Stop,
+            "the attempt cap must stop the retry even with budget left"
+        );
+    }
+
+    #[test]
+    fn create_retry_stops_when_the_budget_is_spent() {
+        let retry = CreateRetry::new(Duration::ZERO, 7);
+        assert_eq!(
+            retry.plan_create(
+                &mutation_lock_timeout(Duration::from_millis(1)),
+                1,
+                Duration::ZERO
+            ),
+            CreateAttemptPlan::Stop
+        );
+    }
+
+    #[test]
+    fn create_retry_ignores_other_transient_failures() {
+        // DATABASE_UNAVAILABLE and a bare UNAVAILABLE also carry RetryInfo, but
+        // a create may have persisted before them, so repeating is unsafe.
+        let retry = CreateRetry::new(Duration::from_mins(1), 7);
+        let database = openshell_core::rpc_error::unavailable(
+            "DATABASE_UNAVAILABLE",
+            "database is unavailable",
+            Duration::from_millis(10),
+        );
+        assert_eq!(
+            retry.plan_create(&database, 1, Duration::ZERO),
+            CreateAttemptPlan::Stop
+        );
+        assert_eq!(
+            retry.plan_create(
+                &Status::unavailable("gateway restarting"),
+                1,
+                Duration::ZERO
+            ),
+            CreateAttemptPlan::Stop
+        );
+        assert_eq!(
+            retry.plan_create(&Status::invalid_argument("bad name"), 1, Duration::ZERO),
+            CreateAttemptPlan::Stop
+        );
+    }
+
+    #[test]
+    fn create_retry_deadline_saturates_for_a_huge_budget() {
+        let deadline = deadline_after(Duration::MAX);
+        assert!(
+            deadline > Instant::now(),
+            "a budget that overflows Instant must still produce a future deadline"
+        );
+    }
+
+    #[test]
+    fn create_retry_annotation_names_the_attempts_and_the_lock_timeout() {
+        assert_eq!(
+            create_retry_annotation(2, Some("gateway busy")),
+            " (create retry stopped after 2 create attempts; last mutation lock timeout: gateway busy)"
+        );
+        assert_eq!(
+            create_retry_annotation(1, None),
+            " (create retry stopped after 1 create attempt)"
+        );
+    }
+
+    #[test]
+    fn create_retry_timeout_prefers_the_flag_then_the_environment() {
+        assert_eq!(
+            resolve_create_retry_timeout(Some(5)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            resolve_create_retry_timeout(Some(0)),
+            Duration::ZERO,
+            "--no-create-retry disables retries"
+        );
+        assert_eq!(
+            resolve_create_retry_timeout(Some(u32::MAX)),
+            Duration::from_secs(MAX_CREATE_RETRY_TIMEOUT_SECS),
+            "the flag is clamped to 24 hours like the environment"
+        );
+        Environment::new()
+            .set("OPENSHELL_CREATE_RETRY_TIMEOUT", "7")
+            .run(|| {
+                assert_eq!(
+                    resolve_create_retry_timeout(None),
+                    Duration::from_secs(7),
+                    "the environment supplies the budget when the flag is absent"
+                );
+                assert_eq!(
+                    resolve_create_retry_timeout(Some(3)),
+                    Duration::from_secs(3),
+                    "the flag wins over the environment"
+                );
+            });
+        Environment::new()
+            .remove("OPENSHELL_CREATE_RETRY_TIMEOUT")
+            .run(|| {
+                assert_eq!(
+                    resolve_create_retry_timeout(None),
+                    Duration::from_mins(1),
+                    "retries stay on by default"
+                );
+            });
+        Environment::new()
+            .set("OPENSHELL_CREATE_RETRY_TIMEOUT", "0")
+            .run(|| {
+                assert_eq!(
+                    resolve_create_retry_timeout(None),
+                    Duration::ZERO,
+                    "a zero environment budget disables retries like --no-create-retry"
+                );
+            });
+        for value in ["90000", "18446744073709551615", "18446744073709551616"] {
+            Environment::new()
+                .set("OPENSHELL_CREATE_RETRY_TIMEOUT", value)
+                .run(|| {
+                    assert_eq!(
+                        resolve_create_retry_timeout(None),
+                        Duration::from_secs(MAX_CREATE_RETRY_TIMEOUT_SECS),
+                        "an oversized environment budget is clamped to 24 hours, \
+                         including a value above u64::MAX"
+                    );
+                });
+        }
+        for value in ["abc", "-1"] {
+            Environment::new()
+                .set("OPENSHELL_CREATE_RETRY_TIMEOUT", value)
+                .run(|| {
+                    assert_eq!(
+                        resolve_create_retry_timeout(None),
+                        Duration::from_mins(1),
+                        "an unparseable environment budget falls back to the default"
+                    );
+                });
+        }
+    }
     use crate::TEST_ENV_LOCK;
-    use hyper::StatusCode;
-    use openshell_bootstrap::{load_active_gateway, store_gateway_metadata};
+    use crate::commands::common::{
+        parse_credential_expiry_pairs, parse_credential_pairs, progress_step_from_metadata,
+    };
+    use crate::test_utils::Environment;
+    use openshell_bootstrap::GatewayMetadata;
     use std::fs;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
     use std::path::Path;
     use std::process::Command;
-    use std::thread;
+    use tonic::Status;
 
-    use openshell_bootstrap::GatewayMetadata;
-    use openshell_core::proto::{SandboxCondition, SandboxStatus};
+    use openshell_core::progress::{
+        PROGRESS_STEP_PULLING_IMAGE, PROGRESS_STEP_REQUESTING_SANDBOX,
+        PROGRESS_STEP_STARTING_SANDBOX,
+    };
+    use openshell_core::proto::{
+        EndpointResult, EndpointStatus, GetSandboxConfigResponse, GpuResourceRequirements,
+        PolicySource, PolicyStatus, ResourceRequirements, Sandbox, SandboxCondition, SandboxPhase,
+        SandboxPolicy, SandboxPolicyRevision, SandboxResources, SandboxRestartPolicy, SandboxSpec,
+        SandboxStatus, SandboxWorkloadConfig, SandboxWorkloadTemplate,
+        SandboxWorkloadTemplateProvenance, SandboxWorkloadTemplateSpec, ServiceAuthorizationMode,
+        ServiceEndpoint, ServiceEndpointResponse, WorkspaceMember, WorkspaceRole,
+        datamodel::v1::ObjectMeta,
+    };
 
-    struct EnvVarGuard {
-        key: &'static str,
-        original: Option<String>,
-    }
+    #[test]
+    fn policy_revision_json_includes_revision_provenance() {
+        let revision = SandboxPolicyRevision {
+            version: 2,
+            policy_hash: "hash".to_string(),
+            provenance: std::collections::HashMap::from([(
+                "openshell.nvidia.com/policy-signature".to_string(),
+                "signed".to_string(),
+            )]),
+            ..Default::default()
+        };
 
-    #[allow(unsafe_code)]
-    impl EnvVarGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let original = std::env::var(key).ok();
-            unsafe {
-                std::env::set_var(key, value);
-            }
-            Self { key, original }
-        }
+        let json = policy_revision_to_json(
+            "sandbox",
+            Some("example"),
+            Some(2),
+            &revision,
+            PolicyStatus::Pending,
+            PolicyGetView::Metadata,
+        )
+        .unwrap();
 
-        fn unset(key: &'static str) -> Self {
-            let original = std::env::var(key).ok();
-            unsafe {
-                std::env::remove_var(key);
-            }
-            Self { key, original }
-        }
-    }
-
-    #[allow(unsafe_code)]
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            if let Some(value) = &self.original {
-                unsafe {
-                    std::env::set_var(self.key, value);
-                }
-            } else {
-                unsafe {
-                    std::env::remove_var(self.key);
-                }
-            }
-        }
-    }
-
-    fn with_tmp_xdg<F: FnOnce()>(tmp: &Path, f: F) {
-        let _guard = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let guard = EnvVarGuard::set(
-            "XDG_CONFIG_HOME",
-            tmp.to_str().expect("temp path should be utf-8"),
+        assert_eq!(
+            json["provenance"]["openshell.nvidia.com/policy-signature"],
+            "signed"
         );
-        f();
-        drop(guard);
     }
 
-    fn edge_registration(name: &str, endpoint: &str) -> GatewayMetadata {
-        GatewayMetadata {
-            name: name.to_string(),
-            gateway_endpoint: endpoint.to_string(),
-            is_remote: true,
-            gateway_port: 0,
-            remote_host: None,
-            resolved_host: None,
-            auth_mode: Some("cloudflare_jwt".to_string()),
-            edge_team_domain: None,
-            edge_auth_url: None,
+    #[test]
+    fn policy_list_json_reuses_metadata_contract() {
+        let load_error = "policy failed after checking café.example/非常に長いパス";
+        let revisions = vec![SandboxPolicyRevision {
+            version: 7,
+            policy_hash: "0123456789abcdef".to_string(),
+            status: PolicyStatus::Failed as i32,
+            load_error: load_error.to_string(),
+            created_time: openshell_core::time::timestamp_from_millis(100).ok(),
+            loaded_time: openshell_core::time::timestamp_from_millis(200).ok(),
+            policy: Some(SandboxPolicy::default()),
+            provenance: std::collections::HashMap::from([(
+                "source".to_string(),
+                "provider-composition".to_string(),
+            )]),
+        }];
+
+        let values = policy_revision_list_json("sandbox", Some("dev"), &revisions)
+            .expect("policy list JSON");
+
+        assert_eq!(
+            values[0],
+            serde_json::json!({
+                "scope": "sandbox",
+                "sandbox": "dev",
+                "version": 7,
+                "hash": "0123456789abcdef",
+                "status": "failed",
+                "created_at_ms": 100,
+                "loaded_at_ms": 200,
+                "load_error": load_error,
+                "provenance": {"source": "provider-composition"},
+            })
+        );
+        assert!(values[0].get("policy").is_none());
+        assert!(values[0].get("active_version").is_none());
+
+        let unknown = policy_revision_list_json(
+            "global",
+            None,
+            &[SandboxPolicyRevision {
+                version: 8,
+                status: 999,
+                ..Default::default()
+            }],
+        )
+        .expect("global policy list JSON");
+        assert_eq!(unknown[0]["scope"], "global");
+        assert_eq!(unknown[0]["status"], "unspecified");
+        assert!(unknown[0].get("sandbox").is_none());
+    }
+
+    #[test]
+    fn policy_revision_table_handles_unicode_load_errors() {
+        // Stored diagnostics can contain Unicode paths. Byte 40 splits the
+        // character in the 40-scalar case; longer errors must also remain safe.
+        let revisions = [
+            String::new(),
+            "a".repeat(40),
+            "a".repeat(41),
+            format!("{}é", "a".repeat(39)),
+            format!("{}éz", "a".repeat(39)),
+        ]
+        .into_iter()
+        .map(|load_error| SandboxPolicyRevision {
+            version: 1,
+            status: PolicyStatus::Failed as i32,
+            load_error,
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+
+        super::print_policy_revision_table(&revisions);
+    }
+
+    #[test]
+    fn service_endpoint_json_has_raw_fields_and_normalized_url() {
+        let response = ServiceEndpointResponse {
+            application_url: String::new(),
+            gateway_url: String::new(),
+            endpoint: Some(ServiceEndpoint {
+                metadata: Some(ObjectMeta {
+                    workspace: "team-a".to_string(),
+                    ..Default::default()
+                }),
+                sandbox: "api".to_string(),
+                name: String::new(),
+                target_port: 8080,
+                authorization_mode: ServiceAuthorizationMode::BearerPassthrough as i32,
+                ..Default::default()
+            }),
+            url: "https://api.openshell.localhost:3000/".to_string(),
+        };
+
+        let value = service_endpoint_to_json(&response, "https://gateway.example:17670")
+            .expect("service endpoint JSON");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "workspace": "team-a",
+                "sandbox": "api",
+                "service": "",
+                "target_port": 8080,
+                "authorization_mode": "bearer_passthrough",
+                "url": "https://api.openshell.localhost:17670/",
+                "application_url": "",
+                "gateway_url": "",
+            })
+        );
+        assert!(service_endpoint_to_json(&ServiceEndpointResponse::default(), "unused").is_none());
+    }
+
+    #[test]
+    fn workspace_member_json_uses_stable_role_names() {
+        for (role, expected) in [
+            (WorkspaceRole::Admin as i32, "admin"),
+            (WorkspaceRole::User as i32, "user"),
+            (999, "unknown"),
+        ] {
+            let value = workspace_member_to_json(&WorkspaceMember {
+                metadata: Some(ObjectMeta {
+                    id: "internal-id".to_string(),
+                    ..Default::default()
+                }),
+                principal_subject: "oidc-subject".to_string(),
+                role,
+            });
+            assert_eq!(
+                value,
+                serde_json::json!({"subject": "oidc-subject", "role": expected})
+            );
+            assert!(!value.to_string().contains("internal-id"));
         }
     }
 
@@ -4495,171 +8734,1033 @@ mod tests {
 
     #[test]
     fn parse_credential_pairs_reads_value_from_environment_for_key_only_form() {
-        let _guard = EnvVarGuard::set("NAV_PARSE_CREDENTIAL_TEST_KEY", "from-env");
-
-        let parsed =
-            parse_credential_pairs(&["NAV_PARSE_CREDENTIAL_TEST_KEY".to_string()]).expect("parse");
-        assert_eq!(
-            parsed.get("NAV_PARSE_CREDENTIAL_TEST_KEY"),
-            Some(&"from-env".to_string())
-        );
+        Environment::new()
+            .set("NAV_PARSE_CREDENTIAL_TEST_KEY", "from-env")
+            .run(|| {
+                let parsed = parse_credential_pairs(&["NAV_PARSE_CREDENTIAL_TEST_KEY".to_string()])
+                    .expect("parse");
+                assert_eq!(
+                    parsed.get("NAV_PARSE_CREDENTIAL_TEST_KEY"),
+                    Some(&"from-env".to_string())
+                );
+            });
     }
 
     #[test]
     fn parse_credential_pairs_rejects_missing_environment_for_key_only_form() {
-        let _guard = EnvVarGuard::unset("NAV_PARSE_CREDENTIAL_MISSING");
-
-        let err = parse_credential_pairs(&["NAV_PARSE_CREDENTIAL_MISSING".to_string()])
-            .expect_err("missing env should error");
-        assert!(err.to_string().contains(
+        Environment::new()
+            .remove("NAV_PARSE_CREDENTIAL_MISSING")
+            .run(|| {
+                let err = parse_credential_pairs(&["NAV_PARSE_CREDENTIAL_MISSING".to_string()])
+                    .expect_err("missing env should error");
+                assert!(err.to_string().contains(
             "requires local env var 'NAV_PARSE_CREDENTIAL_MISSING' to be set to a non-empty value"
         ));
+            });
     }
 
     #[test]
     fn parse_credential_pairs_rejects_empty_environment_for_key_only_form() {
-        let _guard = EnvVarGuard::set("NAV_PARSE_CREDENTIAL_EMPTY", "");
-
-        let err = parse_credential_pairs(&["NAV_PARSE_CREDENTIAL_EMPTY".to_string()])
-            .expect_err("empty env should error");
-        assert!(err.to_string().contains(
+        Environment::new()
+            .set("NAV_PARSE_CREDENTIAL_EMPTY", "")
+            .run(|| {
+                let err = parse_credential_pairs(&["NAV_PARSE_CREDENTIAL_EMPTY".to_string()])
+                    .expect_err("empty env should error");
+                assert!(err.to_string().contains(
             "requires local env var 'NAV_PARSE_CREDENTIAL_EMPTY' to be set to a non-empty value"
         ));
+            });
     }
 
     #[test]
-    fn inferred_provider_type_returns_type_for_known_command() {
-        let result = inferred_provider_type(&["claude".to_string(), "--help".to_string()]);
-        assert_eq!(result, Some("claude".to_string()));
+    fn parse_env_from_pairs_reads_named_and_same_name_environment_variables() {
+        Environment::new()
+            .set("NAV_PARSE_ENV_FROM_NAMED", "named-value")
+            .set("NAV_PARSE_ENV_FROM_SAME", "same-name-value")
+            .run(|| {
+                let parsed = parse_env_from_pairs(&[
+                    "SANDBOX_NAMED=NAV_PARSE_ENV_FROM_NAMED".to_string(),
+                    "NAV_PARSE_ENV_FROM_SAME".to_string(),
+                ])
+                .expect("parse");
+                assert_eq!(
+                    parsed.get("SANDBOX_NAMED"),
+                    Some(&"named-value".to_string())
+                );
+                assert_eq!(
+                    parsed.get("NAV_PARSE_ENV_FROM_SAME"),
+                    Some(&"same-name-value".to_string())
+                );
+            });
     }
 
     #[test]
-    fn inferred_provider_type_returns_none_for_unknown_command() {
-        let result = inferred_provider_type(&["bash".to_string()]);
-        assert_eq!(result, None);
+    fn parse_env_from_pairs_rejects_missing_invalid_reserved_and_duplicate_keys() {
+        Environment::new()
+            .remove("NAV_PARSE_ENV_FROM_MISSING")
+            .set("NAV_PARSE_ENV_FROM_PRESENT", "value")
+            .run(|| {
+                for (input, expected) in [
+                    ("TARGET=NAV_PARSE_ENV_FROM_MISSING", "is not set"),
+                    ("1BAD=NAV_PARSE_ENV_FROM_PRESENT", "key must match"),
+                    ("TARGET=BAD-NAME", "source must match"),
+                    ("OPENSHELL_RESERVED=NAV_PARSE_ENV_FROM_PRESENT", "reserved"),
+                ] {
+                    let error =
+                        parse_env_from_pairs(&[input.to_string()]).expect_err("must reject");
+                    assert!(
+                        error.to_string().contains(expected),
+                        "unexpected error: {error}"
+                    );
+                }
+
+                let error = parse_env_from_pairs(&[
+                    "TARGET=NAV_PARSE_ENV_FROM_PRESENT".to_string(),
+                    "TARGET=NAV_PARSE_ENV_FROM_PRESENT".to_string(),
+                ])
+                .expect_err("duplicate must reject");
+                assert!(error.to_string().contains("duplicate --env-from"));
+            });
     }
 
     #[test]
-    fn inferred_provider_type_returns_none_for_empty_command() {
-        let result = inferred_provider_type(&[]);
-        assert_eq!(result, None);
+    fn parse_secret_material_env_pairs_reads_value_from_named_environment_variable() {
+        Environment::new()
+            .set("NAV_PARSE_SME_NAMED", "pem-material")
+            .run(|| {
+                let parsed = parse_secret_material_env_pairs(&[
+                    "private_key=NAV_PARSE_SME_NAMED".to_string()
+                ])
+                .expect("parse");
+                assert_eq!(parsed.get("private_key"), Some(&"pem-material".to_string()));
+            });
     }
 
     #[test]
-    fn inferred_provider_type_normalizes_aliases() {
-        // `glab` should resolve to `gitlab`
-        let result = inferred_provider_type(&["glab".to_string()]);
-        assert_eq!(result, Some("gitlab".to_string()));
-
-        // `gh` should resolve to `github`
-        let result = inferred_provider_type(&["gh".to_string()]);
-        assert_eq!(result, Some("github".to_string()));
+    fn parse_secret_material_env_pairs_defaults_env_name_to_key() {
+        Environment::new()
+            .set("NAV_PARSE_SME_KEY_ONLY", "key-only-material")
+            .run(|| {
+                let parsed =
+                    parse_secret_material_env_pairs(&["NAV_PARSE_SME_KEY_ONLY".to_string()])
+                        .expect("parse");
+                assert_eq!(
+                    parsed.get("NAV_PARSE_SME_KEY_ONLY"),
+                    Some(&"key-only-material".to_string())
+                );
+            });
     }
 
     #[test]
-    fn inferred_provider_type_handles_full_path() {
-        let result = inferred_provider_type(&["/usr/local/bin/claude".to_string()]);
-        assert_eq!(result, Some("claude".to_string()));
+    fn parse_secret_material_env_pairs_rejects_missing_environment() {
+        Environment::new().remove("NAV_PARSE_SME_MISSING").run(|| {
+            let err =
+                parse_secret_material_env_pairs(&["private_key=NAV_PARSE_SME_MISSING".to_string()])
+                    .expect_err("missing env should error");
+            assert!(err.to_string().contains(
+                "requires local env var 'NAV_PARSE_SME_MISSING' to be set to a non-empty value"
+            ));
+        });
+    }
+
+    #[test]
+    fn parse_secret_material_env_pairs_rejects_empty_environment_value() {
+        Environment::new()
+            .set("NAV_PARSE_SME_EMPTY", "   ")
+            .run(|| {
+                let err = parse_secret_material_env_pairs(&[
+                    "private_key=NAV_PARSE_SME_EMPTY".to_string()
+                ])
+                .expect_err("blank env should error");
+                assert!(err.to_string().contains(
+                    "requires local env var 'NAV_PARSE_SME_EMPTY' to be set to a non-empty value"
+                ));
+            });
+    }
+
+    #[test]
+    fn parse_secret_material_env_pairs_rejects_empty_key() {
+        let err = parse_secret_material_env_pairs(&["=NAV_PARSE_SME_NO_KEY".to_string()])
+            .expect_err("empty key should error");
+        assert!(err.to_string().contains("key cannot be empty"));
+    }
+
+    #[test]
+    fn parse_secret_material_env_pairs_rejects_duplicate_keys() {
+        Environment::new()
+            .set("NAV_PARSE_SME_DUP", "value")
+            .run(|| {
+                let err = parse_secret_material_env_pairs(&[
+                    "private_key=NAV_PARSE_SME_DUP".to_string(),
+                    "private_key=NAV_PARSE_SME_DUP".to_string(),
+                ])
+                .expect_err("duplicate key should error");
+                assert!(
+                    err.to_string()
+                        .contains("key 'private_key' supplied more than once")
+                );
+            });
+    }
+
+    #[test]
+    fn parse_credential_expiry_pairs_accepts_epoch_millis_and_rfc3339() {
+        let parsed = parse_credential_expiry_pairs(&[
+            "API_TOKEN=1767225600000".to_string(),
+            "MS_GRAPH_ACCESS_TOKEN=2026-01-01T00:00:00Z".to_string(),
+        ])
+        .expect("parse");
+
+        assert_eq!(parsed.get("API_TOKEN"), Some(&1_767_225_600_000));
+        assert_eq!(
+            parsed.get("MS_GRAPH_ACCESS_TOKEN"),
+            Some(&1_767_225_600_000)
+        );
+    }
+
+    #[test]
+    fn parse_credential_expiry_pairs_accepts_zero_to_clear_expiry() {
+        let parsed =
+            parse_credential_expiry_pairs(&["API_TOKEN=0".to_string()]).expect("parse zero");
+
+        assert_eq!(parsed.get("API_TOKEN"), Some(&0));
+    }
+
+    #[test]
+    fn parse_credential_expiry_rejects_invalid_timestamp() {
+        for value in ["next-week", "2026-01-01T00:00:00"] {
+            let err = parse_credential_expiry_pairs(&[format!("API_TOKEN={value}")])
+                .expect_err("invalid timestamp should error");
+
+            assert!(
+                err.to_string()
+                    .contains("must be a Unix epoch millisecond timestamp, RFC3339 timestamp, or ISO 8601 timestamp with a UTC offset")
+            );
+        }
+    }
+
+    #[test]
+    fn parse_credential_expiry_cli_value_accepts_rfc3339_and_iso8601() {
+        for value in ["2026-01-01T01:00:00+01:00", "2026-01-01T01+01"] {
+            assert_eq!(
+                parse_credential_expiry_cli_value(value).unwrap(),
+                1_767_225_600_000,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_credential_expiry_preserves_fractional_millis_and_leap_seconds() {
+        for (value, expected) in [
+            ("2026-01-01T00:00:00.123999999Z", 1_767_225_600_123),
+            ("2016-12-31T23:59:60.250Z", 1_483_228_800_250),
+        ] {
+            assert_eq!(
+                parse_credential_expiry_cli_value(value).unwrap(),
+                expected,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_credential_expiry_rejects_pre_epoch_values() {
+        for value in ["-1", "1969-12-31T23:59:59.999999999Z"] {
+            assert!(parse_credential_expiry_cli_value(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn progress_step_metadata_values_map_to_cli_steps() {
+        assert_eq!(
+            progress_step_from_metadata(PROGRESS_STEP_REQUESTING_SANDBOX),
+            Some(ProvisioningStep::RequestingSandbox)
+        );
+        assert_eq!(
+            progress_step_from_metadata(PROGRESS_STEP_PULLING_IMAGE),
+            Some(ProvisioningStep::PullingSandboxImage)
+        );
+        assert_eq!(
+            progress_step_from_metadata(PROGRESS_STEP_STARTING_SANDBOX),
+            Some(ProvisioningStep::StartingSandbox)
+        );
+        assert_eq!(progress_step_from_metadata("driver-private-step"), None);
+    }
+
+    #[test]
+    fn parse_cli_setting_value_parses_bool_aliases() {
+        let yes_value = parse_cli_setting_value("ocsf_json_enabled", "yes").expect("parse yes");
+        assert_eq!(
+            yes_value.value,
+            Some(openshell_core::proto::setting_value::Value::BoolValue(true))
+        );
+
+        let zero_value = parse_cli_setting_value("ocsf_json_enabled", "0").expect("parse 0");
+        assert_eq!(
+            zero_value.value,
+            Some(openshell_core::proto::setting_value::Value::BoolValue(
+                false
+            ))
+        );
+    }
+
+    #[test]
+    fn parse_cli_setting_value_rejects_invalid_bool() {
+        let err = parse_cli_setting_value("ocsf_json_enabled", "maybe")
+            .expect_err("invalid bool should fail");
+        assert!(err.to_string().contains("invalid bool value"));
+    }
+
+    #[test]
+    fn parse_cli_setting_value_rejects_unknown_key() {
+        let err =
+            parse_cli_setting_value("unknown_key", "value").expect_err("unknown key should fail");
+        assert!(err.to_string().contains("unknown setting key"));
+    }
+
+    #[test]
+    fn build_sandbox_resource_limits_sets_limits_only() {
+        let resources = build_sandbox_resource_limits(Some("500m"), Some("2Gi"))
+            .expect("resource limits should parse")
+            .expect("resource limits should be present");
+
+        let limits = resources
+            .fields
+            .get("limits")
+            .and_then(|value| value.kind.as_ref())
+            .and_then(|kind| match kind {
+                prost_types::value::Kind::StructValue(inner) => Some(inner),
+                _ => None,
+            })
+            .expect("limits should be a struct");
+
+        assert_eq!(
+            limits
+                .fields
+                .get("cpu")
+                .and_then(|value| value.kind.as_ref())
+                .and_then(|kind| match kind {
+                    prost_types::value::Kind::StringValue(value) => Some(value.as_str()),
+                    _ => None,
+                }),
+            Some("500m")
+        );
+        assert_eq!(
+            limits
+                .fields
+                .get("memory")
+                .and_then(|value| value.kind.as_ref())
+                .and_then(|kind| match kind {
+                    prost_types::value::Kind::StringValue(value) => Some(value.as_str()),
+                    _ => None,
+                }),
+            Some("2Gi")
+        );
+        assert!(!resources.fields.contains_key("requests"));
+    }
+
+    #[test]
+    fn build_sandbox_resource_limits_rejects_invalid_quantities() {
+        assert!(build_sandbox_resource_limits(Some("0"), None).is_err());
+        assert!(build_sandbox_resource_limits(Some("half"), None).is_err());
+        assert!(build_sandbox_resource_limits(None, Some("0Gi")).is_err());
+        assert!(build_sandbox_resource_limits(None, Some("1.5Gi")).is_err());
+    }
+
+    #[test]
+    fn parse_driver_config_json_accepts_driver_keyed_object() {
+        let config =
+            parse_driver_config_json(r#"{"kubernetes":{"pod":{"node_selector":{"pool":"gpu"}}}}"#)
+                .expect("driver config should parse");
+
+        let kubernetes = config
+            .fields
+            .get("kubernetes")
+            .and_then(|value| value.kind.as_ref())
+            .and_then(|kind| match kind {
+                prost_types::value::Kind::StructValue(inner) => Some(inner),
+                _ => None,
+            })
+            .expect("kubernetes block should be a struct");
+        let pod = kubernetes
+            .fields
+            .get("pod")
+            .and_then(|value| value.kind.as_ref())
+            .and_then(|kind| match kind {
+                prost_types::value::Kind::StructValue(inner) => Some(inner),
+                _ => None,
+            })
+            .expect("pod block should be a struct");
+
+        assert!(pod.fields.contains_key("node_selector"));
+    }
+
+    #[test]
+    fn parse_driver_config_json_rejects_non_object() {
+        let err = parse_driver_config_json(r#"["kubernetes"]"#)
+            .expect_err("top-level array should be rejected");
+
+        assert!(
+            err.to_string().contains("keyed by driver name"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_driver_config_json_rejects_invalid_json() {
+        let err = parse_driver_config_json(r#"{"kubernetes":"#)
+            .expect_err("invalid JSON should be rejected");
+
+        assert!(
+            err.to_string().contains("must be valid JSON"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
     fn sandbox_should_persist_defaults_to_persistent() {
-        assert!(sandbox_should_persist(true, None));
+        assert!(sandbox_should_persist(true, None, None));
     }
 
     #[test]
     fn sandbox_should_not_persist_when_no_keep_is_set() {
-        assert!(!sandbox_should_persist(false, None));
+        assert!(!sandbox_should_persist(false, None, None));
     }
 
     #[test]
     fn sandbox_should_persist_when_forward_is_requested() {
         let spec = openshell_core::forward::ForwardSpec::new(8080);
-        assert!(sandbox_should_persist(false, Some(&spec)));
+        assert!(sandbox_should_persist(false, Some(&spec), None));
     }
 
     #[test]
-    fn image_requests_gpu_matches_known_gpu_image_names() {
-        for image in [
-            "ghcr.io/nvidia/openshell-community/sandboxes/nvidia-gpu:latest",
-            "registry.example.com/team/gpu:dev",
-            "nvcr.io/example/my-gpu-image@sha256:deadbeef",
-        ] {
-            assert!(
-                image_requests_gpu(image),
-                "expected GPU detection for {image}"
-            );
+    fn sandbox_should_persist_when_service_exposure_is_requested() {
+        assert!(sandbox_should_persist(false, None, Some(8080)));
+    }
+
+    #[test]
+    fn infrastructure_error_with_observed_exit_is_not_a_main_process_result() {
+        let mut sandbox = Sandbox {
+            status: Some(SandboxStatus {
+                exit_code: Some(137),
+                conditions: vec![SandboxCondition {
+                    r#type: "Ready".to_string(),
+                    status: "False".to_string(),
+                    reason: "ComputeResourceMissing".to_string(),
+                    message: "sandbox runtime disappeared".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        sandbox.set_phase(SandboxPhase::Error as i32);
+
+        assert!(!has_main_process_result(&sandbox));
+    }
+
+    #[test]
+    fn main_process_failed_condition_identifies_command_result() {
+        let mut sandbox = Sandbox {
+            status: Some(SandboxStatus {
+                exit_code: Some(7),
+                conditions: vec![SandboxCondition {
+                    r#type: "Ready".to_string(),
+                    status: "False".to_string(),
+                    reason: "MainProcessFailed".to_string(),
+                    message: "canonical main process exited with status 7".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        sandbox.set_phase(SandboxPhase::Error as i32);
+
+        assert!(has_main_process_result(&sandbox));
+    }
+
+    #[test]
+    fn resolve_from_rejects_existing_dockerfile_path() {
+        let temp = tempfile::tempdir().expect("failed to create tempdir");
+        let dockerfile = temp.path().join("Dockerfile");
+        fs::write(&dockerfile, "FROM scratch\n").expect("failed to write Dockerfile");
+
+        let err = resolve_from(dockerfile.to_str().expect("temp path is not UTF-8"))
+            .expect_err("expected local Dockerfile path to be rejected");
+
+        assert!(
+            err.to_string()
+                .contains("no longer builds local Dockerfiles or directories"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("docker build -t <image>"),
+            "expected actionable build guidance: {err}"
+        );
+        assert!(
+            err.to_string().contains("podman build -t <image>"),
+            "expected Podman build guidance: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_from_rejects_missing_explicit_local_path() {
+        let temp = tempfile::tempdir().expect("failed to create tempdir");
+        let missing = temp.path().join("Dockerfile");
+
+        let err = resolve_from(missing.to_str().expect("temp path is not UTF-8"))
+            .expect_err("expected missing explicit local path to be rejected");
+
+        assert!(
+            err.to_string()
+                .contains("no longer builds local Dockerfiles or directories"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_from_rejects_bare_dockerfile_name() {
+        let err = resolve_from("Dockerfile").expect_err("expected bare Dockerfile to be rejected");
+
+        assert!(
+            err.to_string()
+                .contains("no longer builds local Dockerfiles or directories"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_from_keeps_bare_image_reference_when_local_directory_matches() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let temp = tempfile::tempdir().expect("create tempdir");
+        fs::create_dir(temp.path().join("python")).expect("create matching directory");
+        let original_dir = std::env::current_dir().expect("read current directory");
+        std::env::set_current_dir(temp.path()).expect("enter tempdir");
+
+        let result = resolve_from("python");
+
+        std::env::set_current_dir(original_dir).expect("restore current directory");
+        match result.expect("bare image reference should not be a local path") {
+            super::ResolvedSource::Image(image) => assert_eq!(image, "python"),
+            other @ super::ResolvedSource::RootfsTar { .. } => {
+                panic!("expected image source, got {other:?}");
+            }
         }
     }
 
     #[test]
-    fn image_requests_gpu_ignores_non_gpu_image_names() {
-        for image in [
-            "ghcr.io/nvidia/openshell-community/sandboxes/base:latest",
-            "registry.example.com/gpu/team/base:latest",
-            "registry.example.com/team/openclaw:latest",
-            "cuda-toolkit:latest",
-            "registry.example.com/team/graphics:latest",
-        ] {
-            assert!(
-                !image_requests_gpu(image),
-                "did not expect GPU detection for {image}"
-            );
+    fn resolve_from_keeps_dockerfile_named_image_refs_as_images() {
+        let image_ref = "ghcr.io/acme/dockerfile-runner:latest";
+
+        match resolve_from(image_ref).expect("expected image source") {
+            super::ResolvedSource::Image(image) => assert_eq!(image, image_ref),
+            other @ super::ResolvedSource::RootfsTar { .. } => {
+                panic!("expected image ref, got {other:?}");
+            }
         }
     }
 
     #[test]
-    fn source_requests_gpu_detects_known_community_gpu_name() {
-        assert!(source_requests_gpu("nvidia-gpu"));
-        assert!(!source_requests_gpu("base"));
+    fn resolve_from_classifies_tar_archive() {
+        let temp = tempfile::tempdir().expect("failed to create tempdir");
+        let archive = temp.path().join("rootfs.tar");
+        fs::write(&archive, b"fake tar content").expect("failed to write archive");
+
+        match resolve_from(archive.to_str().expect("temp path is not UTF-8"))
+            .expect("expected RootfsTar source")
+        {
+            super::ResolvedSource::RootfsTar { path } => {
+                assert_eq!(
+                    path,
+                    archive
+                        .canonicalize()
+                        .expect("failed to canonicalize archive")
+                );
+            }
+            other @ super::ResolvedSource::Image(_) => {
+                panic!("expected RootfsTar source, got {other:?}");
+            }
+        }
     }
 
     #[test]
-    fn ready_false_condition_message_prefers_reason_and_message() {
+    fn resolve_from_classifies_tar_gz_archive() {
+        let temp = tempfile::tempdir().expect("failed to create tempdir");
+        let archive = temp.path().join("rootfs.tar.gz");
+        fs::write(&archive, b"fake tar.gz content").expect("failed to write archive");
+
+        match resolve_from(archive.to_str().expect("temp path is not UTF-8"))
+            .expect("expected RootfsTar source")
+        {
+            super::ResolvedSource::RootfsTar { path } => {
+                assert_eq!(
+                    path,
+                    archive
+                        .canonicalize()
+                        .expect("failed to canonicalize archive")
+                );
+            }
+            other @ super::ResolvedSource::Image(_) => {
+                panic!("expected RootfsTar source, got {other:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_from_classifies_tgz_archive() {
+        let temp = tempfile::tempdir().expect("failed to create tempdir");
+        let archive = temp.path().join("rootfs.tgz");
+        fs::write(&archive, b"fake tgz content").expect("failed to write archive");
+
+        match resolve_from(archive.to_str().expect("temp path is not UTF-8"))
+            .expect("expected RootfsTar source")
+        {
+            super::ResolvedSource::RootfsTar { path } => {
+                assert_eq!(
+                    path,
+                    archive
+                        .canonicalize()
+                        .expect("failed to canonicalize archive")
+                );
+            }
+            other @ super::ResolvedSource::Image(_) => {
+                panic!("expected RootfsTar source, got {other:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_from_rejects_missing_tar_archive() {
+        let temp = tempfile::tempdir().expect("failed to create tempdir");
+        let missing = temp.path().join("missing.tar");
+
+        let err = resolve_from(missing.to_str().expect("temp path is not UTF-8"))
+            .expect_err("expected missing archive to be rejected");
+
+        assert!(
+            err.to_string().contains("local --from path does not exist"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn filename_looks_like_rootfs_tar_detects_extensions() {
+        use super::filename_looks_like_rootfs_tar;
+        assert!(filename_looks_like_rootfs_tar(Path::new("rootfs.tar")));
+        assert!(filename_looks_like_rootfs_tar(Path::new("rootfs.tar.gz")));
+        assert!(filename_looks_like_rootfs_tar(Path::new("rootfs.tgz")));
+        assert!(filename_looks_like_rootfs_tar(Path::new("IMAGE.TAR")));
+        assert!(filename_looks_like_rootfs_tar(Path::new("my-image.TAR.GZ")));
+        assert!(!filename_looks_like_rootfs_tar(Path::new("Dockerfile")));
+        assert!(!filename_looks_like_rootfs_tar(Path::new("image.zip")));
+    }
+
+    /// The gateway forwards only `template.driver_config.<driver_name>` to the
+    /// selected driver, so a top-level key is silently dropped and the archive
+    /// never reaches the VM driver.
+    #[test]
+    fn rootfs_tar_driver_config_nests_under_vm_key() {
+        use prost_types::value::Kind;
+
+        let config =
+            super::merge_rootfs_tar_driver_config(None, "tok-abc").expect("merge should succeed");
+
+        assert_eq!(
+            config.fields.keys().collect::<Vec<_>>(),
+            vec!["vm"],
+            "rootfs tar config must live under the vm driver key"
+        );
+        let Some(Kind::StructValue(vm)) = config.fields["vm"].kind.as_ref() else {
+            panic!("vm entry must be an object");
+        };
+        let Some(Kind::StringValue(token)) = vm.fields["rootfs_tar_staging_token"].kind.as_ref()
+        else {
+            panic!("rootfs_tar_staging_token must be a string");
+        };
+        assert_eq!(token, "tok-abc");
+        assert!(
+            !vm.fields.contains_key("rootfs_tar_path"),
+            "the CLI never names a host path; the gateway resolves one"
+        );
+    }
+
+    #[test]
+    fn rootfs_tar_driver_config_preserves_existing_vm_settings() {
+        use prost_types::value::Kind;
+
+        let base = parse_driver_config_json(
+            r#"{"vm":{"gpu_device_ids":["0000:2d:00.0"]},"docker":{"userns":"host"}}"#,
+        )
+        .expect("valid driver config json");
+
+        let config = super::merge_rootfs_tar_driver_config(Some(base), "tok-abc")
+            .expect("merge should succeed");
+
+        // The sibling driver block survives untouched.
+        assert!(config.fields.contains_key("docker"));
+
+        let Some(Kind::StructValue(vm)) = config.fields["vm"].kind.as_ref() else {
+            panic!("vm entry must be an object");
+        };
+        assert!(
+            vm.fields.contains_key("gpu_device_ids"),
+            "pre-existing vm settings must not be clobbered"
+        );
+        let Some(Kind::StringValue(token)) = vm.fields["rootfs_tar_staging_token"].kind.as_ref()
+        else {
+            panic!("rootfs_tar_staging_token must be a string");
+        };
+        assert_eq!(token, "tok-abc");
+    }
+
+    #[test]
+    fn rootfs_tar_driver_config_rejects_caller_supplied_token() {
+        let base = parse_driver_config_json(r#"{"vm":{"rootfs_tar_staging_token":"stolen"}}"#)
+            .expect("valid driver config json");
+
+        let err = super::merge_rootfs_tar_driver_config(Some(base), "tok-abc")
+            .expect_err("a caller-supplied staging token must not be silently overwritten");
+
+        assert!(
+            err.to_string()
+                .contains("already sets vm.rootfs_tar_staging_token"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn rootfs_tar_driver_config_rejects_non_object_vm_block() {
+        let base = parse_driver_config_json(r#"{"vm":"nonsense"}"#).expect("valid json object");
+
+        let err = super::merge_rootfs_tar_driver_config(Some(base), "tok-abc")
+            .expect_err("a non-object vm block must be rejected");
+
+        assert!(
+            err.to_string().contains("must be an object"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn rootfs_tar_sources_are_rejected_for_remote_gateways() {
+        let metadata = GatewayMetadata {
+            name: "remote".to_string(),
+            gateway_endpoint: "https://gateway.example.com".to_string(),
+            is_remote: true,
+            gateway_port: 443,
+            remote_host: Some("user@gateway.example.com".to_string()),
+            resolved_host: Some("gateway.example.com".to_string()),
+            auth_mode: None,
+            edge_team_domain: None,
+            edge_auth_url: None,
+            vm_driver_state_dir: None,
+            ..Default::default()
+        };
+
+        assert!(!rootfs_tar_sources_supported_for_gateway(Some(&metadata)));
+    }
+
+    #[test]
+    fn rootfs_tar_sources_are_allowed_for_local_gateways() {
+        let metadata = GatewayMetadata {
+            name: "local".to_string(),
+            gateway_endpoint: "http://127.0.0.1:8080".to_string(),
+            is_remote: false,
+            gateway_port: 8080,
+            remote_host: None,
+            resolved_host: None,
+            auth_mode: None,
+            edge_team_domain: None,
+            edge_auth_url: None,
+            vm_driver_state_dir: None,
+            ..Default::default()
+        };
+
+        assert!(rootfs_tar_sources_supported_for_gateway(Some(&metadata)));
+        assert!(rootfs_tar_sources_supported_for_gateway(None));
+    }
+
+    #[test]
+    fn application_origin_is_preserved_when_gateway_uses_a_port_forward() {
+        let response = ServiceEndpointResponse {
+            application_url: "https://default--demo--web.services.example.com:10443/".into(),
+            gateway_url: "https://default--demo--web.api.example.com:8080/".into(),
+            url: "https://default--demo--web.services.example.com:10443/".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::preferred_service_url(&response, "https://localhost:29092"),
+            response.application_url
+        );
+    }
+
+    #[test]
+    fn service_url_for_gateway_uses_external_gateway_port() {
+        assert_eq!(
+            service_url_for_gateway(
+                "https://quiet-flamingo--notebook.navigator.openshell.localhost:8080/",
+                "https://127.0.0.1:31886"
+            ),
+            "https://quiet-flamingo--notebook.navigator.openshell.localhost:31886/"
+        );
+    }
+
+    #[test]
+    fn service_url_for_gateway_omits_default_external_port() {
+        assert_eq!(
+            service_url_for_gateway(
+                "https://quiet-flamingo--notebook.navigator.openshell.localhost:8080/",
+                "https://gateway.example.com"
+            ),
+            "https://quiet-flamingo--notebook.navigator.openshell.localhost/"
+        );
+    }
+
+    #[test]
+    fn service_url_for_gateway_preserves_service_scheme() {
+        assert_eq!(
+            service_url_for_gateway(
+                "http://quiet-flamingo--notebook.navigator.openshell.localhost:8080/",
+                "https://127.0.0.1:31886"
+            ),
+            "http://quiet-flamingo--notebook.navigator.openshell.localhost:31886/"
+        );
+    }
+
+    #[test]
+    fn service_url_for_gateway_uses_gateway_default_port() {
+        assert_eq!(
+            service_url_for_gateway(
+                "http://quiet-flamingo--notebook.navigator.openshell.localhost:8080/",
+                "https://gateway.example.com"
+            ),
+            "http://quiet-flamingo--notebook.navigator.openshell.localhost:443/"
+        );
+    }
+
+    #[test]
+    fn service_status_error_mentions_required_scope() {
+        let report = service_status_error(
+            "expose service",
+            "sandbox:write",
+            "demo",
+            Status::permission_denied("scope 'sandbox:write' required"),
+        );
+
+        assert_eq!(
+            report.to_string(),
+            "expose service failed: permission denied (requires sandbox:write)"
+        );
+    }
+
+    #[test]
+    fn service_status_error_names_missing_sandbox() {
+        let report = service_status_error(
+            "delete service",
+            "sandbox:write",
+            "web-http",
+            Status::not_found("sandbox not found"),
+        );
+
+        assert_eq!(
+            report.to_string(),
+            "delete service failed: sandbox \"web-http\" not found \
+             (the first argument is the sandbox name, not the service name)"
+        );
+    }
+
+    #[test]
+    fn service_status_error_omits_empty_sandbox_name() {
+        let report = service_status_error(
+            "list services",
+            "sandbox:read",
+            "",
+            Status::not_found("sandbox not found"),
+        );
+
+        assert_eq!(
+            report.to_string(),
+            "list services failed: sandbox not found"
+        );
+    }
+
+    #[test]
+    fn service_status_error_keeps_missing_service_message() {
+        let report = service_status_error(
+            "get service",
+            "sandbox:read",
+            "demo",
+            Status::not_found("service endpoint not found"),
+        );
+
+        assert_eq!(
+            report.to_string(),
+            "get service failed: service endpoint not found"
+        );
+    }
+
+    #[test]
+    fn provisioning_blocker_message_prefers_reason_and_message() {
         let status = SandboxStatus {
-            sandbox_name: "gpu".to_string(),
             agent_pod: "gpu-pod".to_string(),
-            agent_fd: String::new(),
-            sandbox_fd: String::new(),
             conditions: vec![SandboxCondition {
                 r#type: "Ready".to_string(),
                 status: "False".to_string(),
                 reason: "Unschedulable".to_string(),
                 message: "Another GPU sandbox may already be using the available GPU.".to_string(),
-                last_transition_time: String::new(),
+                transition_time: None,
             }],
+            ..Default::default()
         };
 
         assert_eq!(
-            ready_false_condition_message(Some(&status)).as_deref(),
+            provisioning_blocker_message(Some(&status)).as_deref(),
             Some("Unschedulable: Another GPU sandbox may already be using the available GPU.")
         );
     }
 
     #[test]
-    fn ready_false_condition_message_ignores_non_ready_conditions() {
+    fn provisioning_blocker_message_ignores_non_ready_conditions() {
         let status = SandboxStatus {
-            sandbox_name: "gpu".to_string(),
             agent_pod: "gpu-pod".to_string(),
-            agent_fd: String::new(),
-            sandbox_fd: String::new(),
             conditions: vec![SandboxCondition {
                 r#type: "Scheduled".to_string(),
                 status: "True".to_string(),
                 reason: "Scheduled".to_string(),
                 message: "Sandbox scheduled".to_string(),
-                last_transition_time: String::new(),
+                transition_time: None,
             }],
+            ..Default::default()
         };
 
-        assert!(ready_false_condition_message(Some(&status)).is_none());
+        assert!(provisioning_blocker_message(Some(&status)).is_none());
+    }
+
+    #[test]
+    fn provisioning_blocker_message_prefers_unschedulable_pod_scheduled_condition() {
+        let status = SandboxStatus {
+            agent_pod: "pending-pod".to_string(),
+            conditions: vec![
+                SandboxCondition {
+                    r#type: "Ready".to_string(),
+                    status: "False".to_string(),
+                    reason: "ConfigurationPending".to_string(),
+                    message: "Waiting for effective configuration validation".to_string(),
+                    transition_time: None,
+                },
+                SandboxCondition {
+                    r#type: "PodScheduled".to_string(),
+                    status: "False".to_string(),
+                    reason: "Unschedulable".to_string(),
+                    message: "0/11 nodes are available: 11 Insufficient cpu.".to_string(),
+                    transition_time: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            provisioning_blocker_message(Some(&status)).as_deref(),
+            Some("Unschedulable: 0/11 nodes are available: 11 Insufficient cpu.")
+        );
+    }
+
+    #[test]
+    fn provisioning_blocker_message_ignores_scheduled_pod_condition() {
+        let status = SandboxStatus {
+            agent_pod: "scheduled-pod".to_string(),
+            conditions: vec![
+                SandboxCondition {
+                    r#type: "PodScheduled".to_string(),
+                    status: "True".to_string(),
+                    reason: String::new(),
+                    message: String::new(),
+                    transition_time: None,
+                },
+                SandboxCondition {
+                    r#type: "Ready".to_string(),
+                    status: "False".to_string(),
+                    reason: "ConfigurationPending".to_string(),
+                    message: "Waiting for effective configuration validation".to_string(),
+                    transition_time: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            provisioning_blocker_message(Some(&status)).as_deref(),
+            Some("ConfigurationPending: Waiting for effective configuration validation")
+        );
+    }
+
+    #[test]
+    fn provisioning_blocker_message_falls_back_when_pod_scheduled_has_no_detail() {
+        let status = SandboxStatus {
+            agent_pod: "pending-pod".to_string(),
+            conditions: vec![
+                SandboxCondition {
+                    r#type: "PodScheduled".to_string(),
+                    status: "False".to_string(),
+                    reason: String::new(),
+                    message: String::new(),
+                    transition_time: None,
+                },
+                SandboxCondition {
+                    r#type: "Ready".to_string(),
+                    status: "False".to_string(),
+                    reason: "ConfigurationPending".to_string(),
+                    message: String::new(),
+                    transition_time: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            provisioning_blocker_message(Some(&status)).as_deref(),
+            Some("ConfigurationPending")
+        );
+    }
+
+    #[test]
+    fn lifecycle_phase_error_reports_scheduling_failure() {
+        use super::lifecycle_phase_error;
+        use openshell_core::proto::SandboxPhase;
+
+        let sandbox = Sandbox {
+            status: Some(SandboxStatus {
+                phase: SandboxPhase::Error as i32,
+                conditions: vec![SandboxCondition {
+                    r#type: "PodScheduled".into(),
+                    status: "False".into(),
+                    reason: "Unschedulable".into(),
+                    message: "0/5 nodes are available: 1 Too many pods".into(),
+                    transition_time: None,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let err = lifecycle_phase_error(&sandbox, SandboxPhase::Ready, SandboxPhase::Error)
+            .expect("Error phase should fail the wait");
+        assert_eq!(
+            err.to_string(),
+            "Unschedulable: 0/5 nodes are available: 1 Too many pods while waiting for Ready"
+        );
     }
 
     #[test]
     fn provisioning_timeout_message_includes_condition_and_gpu_hint() {
+        let resource_requirements = ResourceRequirements {
+            gpu: Some(GpuResourceRequirements { count: None }),
+        };
         let message = provisioning_timeout_message(
             120,
-            true,
+            Some(&resource_requirements),
             Some("DependenciesNotReady: Pod exists with phase: Pending; Service Exists"),
         );
 
@@ -4670,13 +9771,23 @@ mod tests {
 
     #[test]
     fn provisioning_timeout_message_omits_gpu_hint_for_non_gpu_requests() {
-        let message = provisioning_timeout_message(120, false, None);
+        let message = provisioning_timeout_message(120, None, None);
+
+        assert_eq!(message, "sandbox provisioning timed out after 120s");
+    }
+
+    #[test]
+    fn provisioning_timeout_message_omits_gpu_hint_without_gpu_requirements() {
+        let resource_requirements = ResourceRequirements { gpu: None };
+        let message = provisioning_timeout_message(120, Some(&resource_requirements), None);
 
         assert_eq!(message, "sandbox provisioning timed out after 120s");
     }
 
     fn init_git_repo(path: &Path) {
-        let status = Command::new("git")
+        let mut command = Command::new("git");
+        super::scrub_git_env(&mut command);
+        let status = command
             .args(["init"])
             .current_dir(path)
             .status()
@@ -4691,16 +9802,110 @@ mod tests {
         fs::create_dir_all(repo.join("nested")).expect("create repo");
         init_git_repo(&repo);
 
-        fs::write(repo.join("tracked.txt"), "tracked").expect("write tracked.txt");
+        let source = repo.join("config[1].txt");
+        fs::write(&source, "selected").expect("write literal filename");
+        fs::write(repo.join("config1.txt"), "other").expect("write glob-matched sibling");
         fs::write(repo.join("nested/other.txt"), "other").expect("write other.txt");
 
-        let result = git_sync_files(&repo.join("tracked.txt"));
+        let result = git_sync_files(&source);
         let (base_dir, files) = result.expect("git_sync_files should succeed");
         assert_eq!(
             base_dir,
             fs::canonicalize(&repo).expect("canonicalize repo path")
         );
-        assert_eq!(files, vec!["tracked.txt"]);
+        assert_eq!(files, vec!["config[1].txt"]);
+        assert_eq!(
+            sandbox_upload_plan(&source, true).expect("plan a Git-filtered file upload"),
+            super::SandboxUploadPlan::GitFilteredFile {
+                local_path: fs::canonicalize(&source).expect("canonicalize upload path"),
+                git_basename: "config[1].txt".into(),
+            }
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sandbox_upload_plan_keeps_local_path_with_git_precomposed_basename() {
+        let repo = tempfile::tempdir().expect("create repo");
+        init_git_repo(repo.path());
+        let mut config = Command::new("git");
+        super::scrub_git_env(&mut config);
+        assert!(
+            config
+                .args(["config", "core.precomposeunicode", "true"])
+                .current_dir(repo.path())
+                .status()
+                .expect("set Git filename normalization")
+                .success()
+        );
+        let source_directory = repo.path().join("cafe\u{301}");
+        fs::create_dir(&source_directory).expect("create decomposed directory name");
+        let source = source_directory.join("cafe\u{301}.txt");
+        fs::write(&source, "selected").expect("write decomposed filename");
+        let local_path = fs::canonicalize(&source).expect("canonicalize upload path");
+
+        assert_eq!(
+            sandbox_upload_plan(&source, true).expect("plan a Git-filtered file upload"),
+            super::SandboxUploadPlan::GitFilteredFile {
+                local_path,
+                git_basename: "caf\u{e9}.txt".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn git_sync_files_rechecks_source_when_git_match_names_another_entry() {
+        let repo = tempfile::tempdir().expect("create repo");
+        init_git_repo(repo.path());
+        let repo_root = fs::canonicalize(repo.path()).expect("canonicalize repo path");
+        let requested = "cafe\u{301}.txt";
+        let git_match = repo_root.join("git-name.txt");
+        fs::write(repo_root.join(requested), "requested").expect("write requested file");
+        fs::write(&git_match, "other").expect("write a different file");
+        fs::write(repo_root.join(".gitignore"), format!("/{requested}\n"))
+            .expect("ignore requested file");
+
+        let git = |args: &[&str]| {
+            let mut command = Command::new("git");
+            super::scrub_git_env(&mut command);
+            assert!(
+                command
+                    .args(args)
+                    .current_dir(&repo_root)
+                    .status()
+                    .expect("run Git fixture command")
+                    .success(),
+                "git {args:?} failed"
+            );
+        };
+        git(&["config", "core.precomposeunicode", "true"]);
+        git(&["add", "-f", "--", "git-name.txt"]);
+        // Use a distinct pathname to exercise the fallback even on APFS.
+        let git_listing = "git-name.txt\0";
+        let selected =
+            || super::git_selected_file_basename(&repo_root, Path::new(requested), git_listing);
+
+        assert_eq!(selected().expect("check distinct Git entry"), None);
+        fs::remove_file(&git_match).expect("leave an index-only Git entry");
+        assert_eq!(selected().expect("check index-only Git entry"), None);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(requested, &git_match).expect("link to requested file");
+            assert_eq!(selected().expect("check symlink Git entry"), None);
+        }
+
+        git(&[
+            "-c",
+            "core.precomposeunicode=false",
+            "add",
+            "-f",
+            "--",
+            requested,
+        ]);
+        assert_eq!(
+            selected().expect("check exact tracked source"),
+            Some("git-name.txt".into())
+        );
     }
 
     #[test]
@@ -4726,157 +9931,1198 @@ mod tests {
     }
 
     #[test]
-    fn resolve_gateway_control_target_marks_edge_registration_unmanaged() {
-        let metadata = edge_registration("edge-gateway", "https://gw.example.com");
-        let target = resolve_gateway_control_target_from(Some(metadata), None);
-        assert!(matches!(target, GatewayControlTarget::ExternalRegistration));
+    fn sandbox_upload_plan_errors_for_missing_local_path() {
+        let tmpdir = tempfile::tempdir().expect("create tmpdir");
+        let missing = tmpdir.path().join("missing");
+
+        let err = sandbox_upload_plan(&missing, false).expect_err("missing path should error");
+
+        assert!(
+            err.to_string().contains("local path does not exist"),
+            "expected missing-path error, got: {err}"
+        );
     }
 
     #[test]
-    fn resolve_gateway_control_target_prefers_explicit_remote_override() {
-        let target = resolve_gateway_control_target_from(None, Some("user@host"));
-        match target {
-            GatewayControlTarget::Remote(dest) => assert_eq!(dest, "user@host"),
-            GatewayControlTarget::Local | GatewayControlTarget::ExternalRegistration => {
-                panic!("expected remote target")
-            }
+    fn sandbox_upload_plan_errors_for_missing_local_path_with_git_ignore() {
+        let tmpdir = tempfile::tempdir().expect("create tmpdir");
+        let repo = tmpdir.path().join("repo");
+        fs::create_dir_all(&repo).expect("create repo");
+        init_git_repo(&repo);
+        let missing = repo.join("missing");
+
+        let err = sandbox_upload_plan(&missing, true).expect_err("missing path should error");
+
+        assert!(
+            err.to_string().contains("local path does not exist"),
+            "expected missing-path error, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_upload_plan_uses_regular_upload_for_symlinks() {
+        let tmpdir = tempfile::tempdir().expect("create tmpdir");
+        let repo = tmpdir.path().join("repo");
+        fs::create_dir_all(repo.join("real-dir")).expect("create repo");
+        init_git_repo(&repo);
+        fs::write(repo.join("real-dir/file.txt"), "file").expect("write file.txt");
+        std::os::unix::fs::symlink("real-dir", repo.join("link-dir")).expect("create symlink");
+
+        let plan = sandbox_upload_plan(&repo.join("link-dir"), true)
+            .expect("symlink upload should be planned");
+
+        assert_eq!(plan, super::SandboxUploadPlan::Regular);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_upload_plan_accepts_dangling_symlinks() {
+        let tmpdir = tempfile::tempdir().expect("create tmpdir");
+        let link = tmpdir.path().join("dangling-link");
+        std::os::unix::fs::symlink("missing-target", &link).expect("create symlink");
+
+        let plan =
+            sandbox_upload_plan(&link, true).expect("dangling symlink upload should be planned");
+
+        assert_eq!(plan, super::SandboxUploadPlan::Regular);
+    }
+
+    #[test]
+    fn sandbox_upload_plan_rejects_empty_filtered_selections() {
+        let tmpdir = tempfile::tempdir().expect("create tmpdir");
+        let repo = tmpdir.path().join("repo");
+        fs::create_dir_all(repo.join("runs")).expect("create repo");
+        init_git_repo(&repo);
+        fs::write(repo.join(".gitignore"), "runs/\n").expect("write .gitignore");
+        fs::write(repo.join("runs/test.json"), r#"{"key":"value"}"#).expect("write test.json");
+
+        fs::create_dir(repo.join("empty")).expect("create empty directory");
+
+        let replaced = repo.join("replaced");
+        fs::create_dir(&replaced).expect("create directory to replace");
+        fs::write(replaced.join("tracked.txt"), "tracked").expect("write tracked child");
+        let mut add = Command::new("git");
+        super::scrub_git_env(&mut add);
+        assert!(
+            add.args(["add", "replaced/tracked.txt"])
+                .current_dir(&repo)
+                .status()
+                .expect("stage tracked child")
+                .success()
+        );
+        fs::remove_dir_all(&replaced).expect("remove directory with tracked child");
+        fs::write(&replaced, "ignored").expect("replace directory with a regular file");
+        fs::write(repo.join(".gitignore"), "runs/\n/replaced\n").expect("write ignore rules");
+
+        for path in [
+            repo.join("runs"),
+            repo.join("runs/test.json"),
+            repo.join("empty"),
+            replaced,
+        ] {
+            let err =
+                sandbox_upload_plan(&path, true).expect_err("empty selection must stop upload");
+            let message = err.to_string();
+            assert!(message.contains("filtering selected no files"), "{message}");
+            assert!(
+                message.contains("Git returned 0 uploadable paths"),
+                "{message}"
+            );
+            assert!(message.contains("--no-git-ignore"), "{message}");
+            assert_eq!(
+                sandbox_upload_plan(&path, false).expect("explicit unfiltered upload"),
+                super::SandboxUploadPlan::Regular,
+            );
         }
     }
 
     #[test]
-    fn gateway_select_uses_explicit_name_without_prompting() {
+    fn sandbox_upload_plan_allows_paths_outside_git_repository() {
         let tmpdir = tempfile::tempdir().expect("create tmpdir");
-        with_tmp_xdg(tmpdir.path(), || {
-            store_gateway_metadata(
-                "alpha",
-                &edge_registration("alpha", "https://alpha.example.com"),
-            )
-            .expect("store gateway");
+        fs::write(tmpdir.path().join("file.txt"), "hello").expect("write file");
 
-            let mut prompted = false;
-            gateway_select_with(Some("alpha"), &None, true, |_, _| {
-                prompted = true;
-                Ok(None)
-            })
-            .expect("select explicit gateway");
-
-            assert_eq!(load_active_gateway().as_deref(), Some("alpha"));
-            assert!(!prompted, "explicit gateway should skip prompting");
-        });
+        for path in [tmpdir.path().to_path_buf(), tmpdir.path().join("file.txt")] {
+            assert_eq!(
+                sandbox_upload_plan(&path, true).expect("upload outside a repository"),
+                super::SandboxUploadPlan::Regular,
+            );
+        }
     }
 
     #[test]
-    fn gateway_select_prefers_active_gateway_as_default_choice() {
+    fn sandbox_upload_plan_selects_only_unignored_files() {
         let tmpdir = tempfile::tempdir().expect("create tmpdir");
-        with_tmp_xdg(tmpdir.path(), || {
-            store_gateway_metadata(
-                "alpha",
-                &edge_registration("alpha", "https://alpha.example.com"),
-            )
-            .expect("store alpha");
-            store_gateway_metadata(
-                "beta",
-                &edge_registration("beta", "https://beta.example.com"),
-            )
-            .expect("store beta");
-            super::save_active_gateway("beta").expect("save active gateway");
+        let repo = tmpdir.path();
+        init_git_repo(repo);
+        fs::write(repo.join(".gitignore"), "*.log\n").expect("write .gitignore");
+        fs::create_dir(repo.join("files")).expect("create files directory");
+        fs::write(repo.join("files/keep.txt"), "keep").expect("write included file");
+        fs::write(repo.join("files/skip.log"), "skip").expect("write ignored file");
 
-            let mut seen_default = None;
-            gateway_select_with(None, &None, true, |gateways, default| {
-                seen_default = Some(default);
-                Ok(Some(gateways[default].name.clone()))
-            })
-            .expect("interactive selection");
-
-            assert_eq!(seen_default, Some(1));
-            assert_eq!(load_active_gateway().as_deref(), Some("beta"));
-        });
-    }
-
-    #[test]
-    fn gateway_select_non_interactive_lists_gateways_without_prompting() {
-        let tmpdir = tempfile::tempdir().expect("create tmpdir");
-        with_tmp_xdg(tmpdir.path(), || {
-            store_gateway_metadata(
-                "alpha",
-                &edge_registration("alpha", "https://alpha.example.com"),
-            )
-            .expect("store gateway");
-
-            let mut prompted = false;
-            gateway_select_with(None, &None, false, |_, _| {
-                prompted = true;
-                Ok(None)
-            })
-            .expect("non-interactive selection");
-
-            assert!(!prompted, "non-interactive mode should not prompt");
-            assert_eq!(load_active_gateway(), None);
-        });
-    }
-
-    #[test]
-    fn gateway_select_items_include_endpoint_and_type() {
-        let gateways = vec![
-            edge_registration("alpha", "https://edge.example.com"),
-            GatewayMetadata {
-                name: "local".to_string(),
-                gateway_endpoint: "http://127.0.0.1:8080".to_string(),
-                is_remote: false,
-                gateway_port: 8080,
-                remote_host: None,
-                resolved_host: None,
-                auth_mode: None,
-                edge_team_domain: None,
-                edge_auth_url: None,
+        assert_eq!(
+            sandbox_upload_plan(&repo.join("files"), true).expect("filtered upload"),
+            super::SandboxUploadPlan::GitAware {
+                base_dir: fs::canonicalize(repo.join("files")).expect("canonical path"),
+                files: vec!["keep.txt".to_string()],
             },
+        );
+    }
+
+    #[test]
+    fn sandbox_upload_plan_filters_linked_worktrees_and_separate_git_dirs() {
+        let tmpdir = tempfile::tempdir().expect("create tmpdir");
+        let repo = tmpdir.path().join("repo");
+        fs::create_dir(&repo).expect("create repo");
+        init_git_repo(&repo);
+        let mut commit = Command::new("git");
+        super::scrub_git_env(&mut commit);
+        assert!(
+            commit
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "initial",
+                ])
+                .current_dir(&repo)
+                .status()
+                .expect("initial commit")
+                .success()
+        );
+
+        let worktree = tmpdir.path().join("worktree");
+        let mut add = Command::new("git");
+        super::scrub_git_env(&mut add);
+        assert!(
+            add.args(["worktree", "add", "--detach"])
+                .arg(&worktree)
+                .current_dir(&repo)
+                .status()
+                .expect("add worktree")
+                .success()
+        );
+
+        let separate = tmpdir.path().join("separate");
+        let mut init = Command::new("git");
+        super::scrub_git_env(&mut init);
+        assert!(
+            init.args(["init", "--separate-git-dir"])
+                .arg(tmpdir.path().join("metadata"))
+                .arg(&separate)
+                .status()
+                .expect("initialize separate git directory")
+                .success()
+        );
+
+        for source in [worktree, separate] {
+            assert!(source.join(".git").is_file());
+            fs::write(source.join(".gitignore"), ".env\n").expect("write ignore rule");
+            fs::write(source.join(".env"), "dummy").expect("write ignored file");
+            fs::write(source.join("keep.txt"), "keep").expect("write included file");
+            let super::SandboxUploadPlan::GitAware { mut files, .. } =
+                sandbox_upload_plan(&source, true).expect("filter gitfile worktree")
+            else {
+                panic!("a gitfile worktree must be filtered");
+            };
+            files.sort();
+            assert_eq!(files, vec![".gitignore", "keep.txt"]);
+        }
+    }
+
+    #[test]
+    fn git_sync_files_ignores_inherited_git_env() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmpdir = tempfile::tempdir().expect("create tmpdir");
+        let repo = tmpdir.path().join("repo");
+        fs::create_dir_all(repo.join("nested")).expect("create repo");
+        init_git_repo(&repo);
+
+        fs::write(repo.join("nested/file.txt"), "file").expect("write file.txt");
+        fs::write(repo.join("top.txt"), "top").expect("write top.txt");
+
+        Environment::new()
+            .set("GIT_DIR", "/tmp/not-the-test-repo/.git")
+            .set("GIT_WORK_TREE", "/tmp/not-the-test-repo")
+            .run(|| {
+                let result = git_sync_files(&repo.join("nested"));
+                let (base_dir, files) = result.expect("git_sync_files should succeed");
+
+                assert_eq!(
+                    base_dir,
+                    fs::canonicalize(repo.join("nested")).expect("canonicalize nested path")
+                );
+                assert_eq!(files, vec!["file.txt"]);
+            });
+    }
+
+    #[test]
+    fn format_endpoint_distinguishes_l4_from_l7_rest() {
+        use openshell_core::proto::{L7Allow, L7DenyRule, L7Rule, NetworkEndpoint};
+
+        let l4 = NetworkEndpoint {
+            host: "host.example.test".to_string(),
+            port: 443,
+            access: openshell_core::proto::NetworkAccessPreset::ReadOnly as i32,
+            rules: vec![L7Rule {
+                allow: Some(L7Allow {
+                    method: "GET".into(),
+                    path: "/orders".into(),
+                    ..Default::default()
+                }),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            format_endpoint(&l4),
+            "host.example.test:443 [L4, no HTTP method/path filter]"
+        );
+        let tcp = NetworkEndpoint {
+            protocol: "tcp".to_string(),
+            access: 0,
+            rules: vec![],
+            ..l4
+        };
+        assert_eq!(
+            format_endpoint(&tcp),
+            "host.example.test:443 [tcp, no HTTP method/path filter]"
+        );
+
+        let l7_readonly = NetworkEndpoint {
+            host: "host.example.test".to_string(),
+            port: 443,
+            protocol: "rest".to_string(),
+            access: openshell_core::proto::NetworkAccessPreset::ReadOnly as i32,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_endpoint(&l7_readonly),
+            "host.example.test:443 [L7 rest, access=read-only]"
+        );
+
+        let l7_scoped = NetworkEndpoint {
+            host: "host.example.test".to_string(),
+            port: 443,
+            protocol: "rest".to_string(),
+            rules: vec![L7Rule {
+                allow: Some(L7Allow {
+                    method: "PUT".to_string(),
+                    path: "/v1/example/resource".to_string(),
+                    ..Default::default()
+                }),
+            }],
+            deny_rules: vec![L7DenyRule {
+                method: "DELETE".to_string(),
+                path: "/v1/example/resource".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            format_endpoint(&l7_scoped),
+            "host.example.test:443 [L7 rest, allow PUT /v1/example/resource, deny DELETE /v1/example/resource]"
+        );
+    }
+
+    #[test]
+    fn sandbox_template_to_json_includes_metadata_labels_and_annotations() {
+        let template = SandboxWorkloadTemplate {
+            metadata: Some(ObjectMeta {
+                id: "template-123".to_string(),
+                name: "gpu-kata".to_string(),
+                labels: std::collections::HashMap::from([(
+                    "team".to_string(),
+                    "runtime".to_string(),
+                )]),
+                annotations: std::collections::HashMap::from([(
+                    "owner".to_string(),
+                    "platform".to_string(),
+                )]),
+                workspace: "default".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let json = super::sandbox_template_to_json(&template);
+
+        assert_eq!(json["labels"]["team"], "runtime");
+        assert_eq!(json["annotations"]["owner"], "platform");
+    }
+
+    #[test]
+    fn sandbox_template_to_json_formats_default_gpu_like_display_output() {
+        let template = SandboxWorkloadTemplate {
+            spec: Some(SandboxWorkloadTemplateSpec {
+                workload: Some(SandboxWorkloadConfig {
+                    resources: Some(SandboxResources {
+                        gpu: Some(GpuResourceRequirements { count: None }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let json = super::sandbox_template_to_json(&template);
+
+        assert_eq!(json["resources"]["gpu"], "default");
+    }
+
+    #[test]
+    fn sandbox_template_to_json_preserves_explicit_gpu_count_as_number() {
+        let template = SandboxWorkloadTemplate {
+            spec: Some(SandboxWorkloadTemplateSpec {
+                workload: Some(SandboxWorkloadConfig {
+                    resources: Some(SandboxResources {
+                        gpu: Some(GpuResourceRequirements { count: Some(2) }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let json = super::sandbox_template_to_json(&template);
+
+        assert_eq!(json["resources"]["gpu"], 2);
+    }
+
+    #[test]
+    fn provisioning_json_exposes_deadline_and_cleanup_separately() {
+        let mut sandbox = Sandbox::default();
+        sandbox.set_phase(SandboxPhase::Error.into());
+        sandbox.status.as_mut().unwrap().provisioning =
+            Some(openshell_core::proto::SandboxProvisioning {
+                attempt_id: "attempt".into(),
+                timeout_time: openshell_core::time::timestamp_from_millis(300_000).ok(),
+                cleanup_error: "Compute reclamation is pending; the gateway will retry".into(),
+                ..Default::default()
+            });
+        let json = super::sandbox_to_json(&sandbox);
+        assert_eq!(json["provisioning"]["attempt_id"], "attempt");
+        assert!(json["provisioning"]["deadline"].is_null());
+        assert!(json["provisioning"]["cleanup_completed_time"].is_null());
+        assert_eq!(json["provisioning"]["timeout_time"], "1970-01-01T00:05:00Z");
+        assert!(
+            json["provisioning"]["cleanup_error"]
+                .as_str()
+                .unwrap()
+                .contains("pending")
+        );
+    }
+
+    #[test]
+    fn retained_sandbox_timeout_message_matches_expired_phase() {
+        let mut record = openshell_core::proto::SandboxProvisioning {
+            preparation_deadline: openshell_core::time::timestamp_from_millis(1_800_000).ok(),
+            timeout_time: openshell_core::time::timestamp_from_millis(1_800_000).ok(),
+            ..Default::default()
+        };
+        let message = super::retained_sandbox_timeout_message(
+            "cold-image",
+            "ImagePreparationTimedOut: preparation expired",
+            &record,
+        );
+        assert!(message.starts_with("ImagePreparationTimedOut: preparation expired\n"));
+        assert!(message.contains("Sandbox 'cold-image' was retained"));
+        assert!(message.contains("image preparation and supervisor startup diagnostics"));
+        assert!(message.contains("image_preparation_timeout_seconds"));
+        assert!(!message.contains("repair its configuration"));
+        assert!(message.contains("openshell sandbox get cold-image"));
+        assert!(message.contains("openshell sandbox start cold-image` after cleanup completes"));
+
+        // An admission timeout retains preparation timestamps. Its completed
+        // transition must select configuration repair rather than a larger budget.
+        record.admission_start_time = openshell_core::time::timestamp_from_millis(600_000).ok();
+        let admission_without_preparation = openshell_core::proto::SandboxProvisioning {
+            timeout_time: record.timeout_time,
+            ..Default::default()
+        };
+        for admission_record in [&record, &admission_without_preparation] {
+            let message = super::retained_sandbox_timeout_message(
+                "invalid-policy",
+                "ProvisioningTimedOut: repair window expired",
+                admission_record,
+            );
+            assert!(message.contains("repair its configuration"));
+            assert!(!message.contains("image_preparation_timeout_seconds"));
+            assert!(
+                message.contains("openshell sandbox start invalid-policy` after cleanup completes")
+            );
+        }
+    }
+
+    #[test]
+    fn provisioning_json_exposes_pending_driver_operation() {
+        for pending in [true, false] {
+            let mut sandbox = Sandbox::default();
+            sandbox.set_phase(SandboxPhase::Provisioning.into());
+            sandbox.status.as_mut().unwrap().provisioning =
+                Some(openshell_core::proto::SandboxProvisioning {
+                    driver_operation_pending: pending,
+                    driver_operation_id: "operation-1".into(),
+                    ..Default::default()
+                });
+            assert_eq!(
+                super::sandbox_to_json(&sandbox)["provisioning"]["driver_operation_pending"],
+                pending
+            );
+            assert_eq!(
+                super::sandbox_to_json(&sandbox)["provisioning"]["driver_operation_id"],
+                "operation-1"
+            );
+        }
+    }
+
+    #[test]
+    fn provisioning_json_distinguishes_preparation_and_admission() {
+        let mut sandbox = Sandbox::default();
+        sandbox.set_phase(SandboxPhase::Provisioning.into());
+        let ceiling = openshell_core::time::timestamp_from_millis(1_800_000).ok();
+        sandbox.status.as_mut().unwrap().provisioning =
+            Some(openshell_core::proto::SandboxProvisioning {
+                preparation_deadline: ceiling,
+                deadline: ceiling,
+                ..Default::default()
+            });
+        let json = super::sandbox_to_json(&sandbox);
+        assert_eq!(json["provisioning"]["phase"], "preparation");
+        assert_eq!(
+            json["provisioning"]["preparation_deadline"],
+            "1970-01-01T00:30:00Z"
+        );
+        assert!(json["provisioning"]["admission_start_time"].is_null());
+        sandbox
+            .status
+            .as_mut()
+            .unwrap()
+            .provisioning
+            .as_mut()
+            .unwrap()
+            .admission_start_time = openshell_core::time::timestamp_from_millis(600_000).ok();
+        assert_eq!(
+            super::sandbox_to_json(&sandbox)["provisioning"]["phase"],
+            "admission"
+        );
+    }
+
+    #[test]
+    fn sandbox_json_exposes_repair_diagnostic_and_accepted_generation() {
+        use openshell_core::proto::{ConfigurationAdmissionState, SandboxConfigurationAdmission};
+
+        let mut sandbox = Sandbox::default();
+        sandbox.set_phase(SandboxPhase::Provisioning as i32);
+        let status = sandbox.status.as_mut().unwrap();
+        status.configuration_admission = Some(SandboxConfigurationAdmission {
+            state: ConfigurationAdmissionState::Rejected as i32,
+            error: "rule image_api requires L7 inspection".to_string(),
+            policy_hash: "candidate-hash".to_string(),
+            ..Default::default()
+        });
+        status.conditions.push(SandboxCondition {
+            r#type: "ConfigurationReady".to_string(),
+            status: "False".to_string(),
+            reason: "ConfigurationInvalid".to_string(),
+            message: "rule image_api requires L7 inspection".to_string(),
+            ..Default::default()
+        });
+        let json = super::sandbox_to_json(&sandbox);
+        assert_eq!(json["configuration_admission"]["state"], "rejected");
+        assert_eq!(json["conditions"][0]["reason"], "ConfigurationInvalid");
+        assert_eq!(
+            super::configuration_failure_message(&sandbox),
+            Some("rule image_api requires L7 inspection")
+        );
+        sandbox
+            .status
+            .as_mut()
+            .unwrap()
+            .configuration_admission
+            .as_mut()
+            .unwrap()
+            .error
+            .clear();
+        assert_eq!(super::configuration_failure_message(&sandbox), None);
+    }
+
+    #[test]
+    fn sandbox_detail_to_json_includes_policy_fields() {
+        let mut sandbox = Sandbox {
+            metadata: Some(ObjectMeta {
+                id: "sb-123".to_string(),
+                name: "test-sb".to_string(),
+                resource_version: 5,
+                created_time: openshell_core::time::timestamp_from_millis(1_609_459_200_000).ok(),
+                ..Default::default()
+            }),
+            created_from_workload_template: Some(SandboxWorkloadTemplateProvenance {
+                name: "gpu-kata".to_string(),
+                resource_version: "7".to_string(),
+            }),
+            ..Default::default()
+        };
+        sandbox.set_phase(SandboxPhase::Ready as i32);
+        sandbox.set_current_policy_version(2);
+        sandbox.spec = Some(SandboxSpec {
+            restart_policy: SandboxRestartPolicy::OnFailure as i32,
+            ..Default::default()
+        });
+        sandbox.status = Some(SandboxStatus {
+            phase: SandboxPhase::Starting as i32,
+            main_process_instance_id: "main-2".to_string(),
+            exit_code: Some(9),
+            restart_count: 2,
+            next_restart_time: openshell_core::time::timestamp_from_millis(1_700_000_000_000).ok(),
+            main_process_started_time: openshell_core::time::timestamp_from_millis(
+                1_699_999_000_000,
+            )
+            .ok(),
+            ..Default::default()
+        });
+
+        let config = GetSandboxConfigResponse {
+            policy_source: PolicySource::Global as i32,
+            global_policy_version: 3,
+            ..Default::default()
+        };
+
+        let json = super::sandbox_detail_to_json(&sandbox, &config).unwrap();
+
+        assert_eq!(json["id"], "sb-123");
+        assert_eq!(json["name"], "test-sb");
+        assert_eq!(json["phase"], "Starting");
+        assert_eq!(json["restart_policy"], "on-failure");
+        assert_eq!(json["main_process_instance_id"], "main-2");
+        assert_eq!(json["exit_code"], 9);
+        assert_eq!(json["restart_count"], 2);
+        assert_eq!(json["next_restart_at_ms"], 1_700_000_000_000_i64);
+        assert_eq!(json["main_process_started_at_ms"], 1_699_999_000_000_i64);
+        assert_eq!(json["policy_source"], "global");
+        assert_eq!(json["revision"], 3);
+        assert!(json["policy"].is_null());
+        assert_eq!(json["created_from_workload_template"]["name"], "gpu-kata");
+        assert_eq!(
+            json["created_from_workload_template"]["resource_version"],
+            "7"
+        );
+    }
+
+    #[test]
+    fn sandbox_detail_to_json_sandbox_source_without_policy() {
+        let sandbox = Sandbox {
+            metadata: Some(ObjectMeta {
+                id: "sb-456".to_string(),
+                name: "no-policy-sb".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let config = GetSandboxConfigResponse {
+            policy_source: PolicySource::Sandbox as i32,
+            version: 0,
+            ..Default::default()
+        };
+
+        let json = super::sandbox_detail_to_json(&sandbox, &config).unwrap();
+
+        assert_eq!(json["policy_source"], "sandbox");
+        assert!(json["revision"].is_null());
+        assert!(json["policy"].is_null());
+    }
+
+    #[test]
+    fn sandbox_detail_keeps_failed_endpoint_separate_from_ready_conditions_in_json_and_yaml() {
+        let sandbox = Sandbox {
+            status: Some(SandboxStatus {
+                phase: SandboxPhase::Ready as i32,
+                endpoint_statuses: vec![EndpointStatus {
+                    endpoint_id: "endpoint:example".to_string(),
+                    host: "tools.example.test".to_string(),
+                    ports: vec![443, 8443],
+                    path: "/mcp".to_string(),
+                    last_result: EndpointResult::TransportFailed as i32,
+                    last_reported_time: Some("2026-09-05T10:01:00Z".parse().unwrap()),
+                    last_failure: None,
+                }],
+                conditions: vec![SandboxCondition {
+                    r#type: "Ready".to_string(),
+                    status: "True".to_string(),
+                    reason: "DependenciesReady".to_string(),
+                    message: "Supervisor session connected".to_string(),
+                    transition_time: "2026-09-05T10:00:00Z".parse().ok(),
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let json = super::sandbox_detail_to_json(
+            &sandbox,
+            &GetSandboxConfigResponse {
+                policy_source: PolicySource::Sandbox as i32,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Both formats preserve the complete endpoint record and independent
+        // lifecycle condition without requiring a join.
+        let yaml = serde_yml::to_string(&json).unwrap();
+        let from_yaml: serde_json::Value = serde_yml::from_str(&yaml).unwrap();
+        for output in [json, from_yaml] {
+            assert_eq!(output["phase"], "Ready");
+            assert_eq!(
+                output["conditions"],
+                serde_json::json!([{
+                    "type": "Ready",
+                    "status": "True",
+                    "reason": "DependenciesReady",
+                    "message": "Supervisor session connected",
+                    "last_transition_time": "2026-09-05T10:00:00Z",
+                }])
+            );
+            assert_eq!(
+                output["endpoint_statuses"],
+                serde_json::json!([{
+                    "endpoint_id": "endpoint:example",
+                    "host": "tools.example.test",
+                    "ports": [443, 8443],
+                    "path": "/mcp",
+                    "last_result": "TransportFailed",
+                    "last_reported_at": "2026-09-05T10:01:00Z",
+                    "last_failure": null,
+                }])
+            );
+        }
+    }
+
+    #[test]
+    fn endpoint_status_display_explains_failure_and_report_time() {
+        let endpoint = EndpointStatus {
+            endpoint_id: "endpoint:example".to_string(),
+            host: "tools.example.test".to_string(),
+            ports: vec![443, 8443],
+            path: "/mcp".to_string(),
+            last_result: EndpointResult::TransportFailed as i32,
+            last_reported_time: Some("2026-09-05T11:01:00Z".parse().unwrap()),
+            last_failure: None,
+        };
+
+        assert_eq!(
+            super::endpoint_status_display_lines(&endpoint),
+            vec![
+                "tools.example.test (ports: 443, 8443; path: /mcp)",
+                "Last result: Connection failed before an HTTP response arrived.",
+                "Reported at (gateway acceptance): 2026-09-05T11:01:00Z",
+            ]
+        );
+    }
+
+    #[test]
+    fn endpoint_status_preserves_address_without_an_observation() {
+        let endpoint = EndpointStatus {
+            endpoint_id: "endpoint:reset".to_string(),
+            host: "tools.example.test".to_string(),
+            ports: vec![443],
+            path: "/**".to_string(),
+            last_result: EndpointResult::NoObservedExchange as i32,
+            last_reported_time: None,
+            last_failure: None,
+        };
+
+        assert_eq!(
+            super::endpoint_status_display_lines(&endpoint),
+            vec![
+                "tools.example.test (ports: 443; path: /**)",
+                "Last result: No exchange observed.",
+                "Reported at (gateway acceptance): no report yet",
+            ]
+        );
+        let sandbox = Sandbox {
+            status: Some(SandboxStatus {
+                endpoint_statuses: vec![endpoint],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let output = super::sandbox_to_json(&sandbox);
+        assert_eq!(
+            output["endpoint_statuses"],
+            serde_json::json!([{
+                "endpoint_id": "endpoint:reset",
+                "host": "tools.example.test",
+                "ports": [443],
+                "path": "/**",
+                "last_result": "NoObservedExchange",
+                "last_reported_at": "",
+                "last_failure": null,
+            }])
+        );
+        assert_eq!(output["conditions"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn token_grant_failure_renders_in_text_and_structured_output() {
+        use openshell_core::proto::{
+            EndpointFailure, EndpointFailureDomain, ProviderCredentialRefreshRecoveryAction,
+            TokenGrantFailureObservation,
+        };
+        let failure = EndpointFailure {
+            domain: EndpointFailureDomain::TokenGrant.into(),
+            code: "provider_authorization_required".to_string(),
+            recovery_action: ProviderCredentialRefreshRecoveryAction::Reauthorize.into(),
+            provider: "github".to_string(),
+            credential_key: "access_token".to_string(),
+            stage: "token_endpoint".to_string(),
+            upstream_http_status: Some(409),
+            request_id: "7e6d5c4b-3a29-4180-9f6e-5d4c3b2a1908".to_string(),
+        };
+        let endpoint = EndpointStatus {
+            host: "tools.example.test".to_string(),
+            last_failure: Some(failure.clone()),
+            ..Default::default()
+        };
+        let observation = TokenGrantFailureObservation {
+            destination_host: "api.example.test".to_string(),
+            destination_port: 8443,
+            failure: Some(failure),
+        };
+        let cause = [
+            "Cause: provider_authorization_required (token grant, stage token_endpoint, upstream HTTP 409)",
+            "Credential: github/access_token",
+            "Recovery: Reauthorize the provider credential.",
+            "Request ID: 7e6d5c4b-3a29-4180-9f6e-5d4c3b2a1908",
         ];
+        // MCP endpoint status places the cause between the result and report time.
+        let endpoint_lines = super::endpoint_status_display_lines(&endpoint);
+        assert_eq!(endpoint_lines[2..6], cause);
+        assert!(endpoint_lines[6].starts_with("Reported at"));
+        assert_eq!(
+            super::token_grant_failure_display_lines(&observation),
+            [&["Destination: api.example.test (port 8443)"][..], &cause].concat()
+        );
 
-        let items = format_gateway_select_items(&gateways);
-        let header = format_gateway_select_header(&gateways);
+        let output = super::sandbox_to_json(&Sandbox {
+            status: Some(SandboxStatus {
+                endpoint_statuses: vec![endpoint],
+                last_token_grant_failure: Some(Box::new(observation)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let failure_json = serde_json::json!({
+            "domain": "token_grant",
+            "code": "provider_authorization_required",
+            "recovery_action": "reauthorize",
+            "provider": "github",
+            "credential_key": "access_token",
+            "stage": "token_endpoint",
+            "upstream_http_status": 409,
+            "request_id": "7e6d5c4b-3a29-4180-9f6e-5d4c3b2a1908",
+        });
+        assert_eq!(output["endpoint_statuses"][0]["last_failure"], failure_json);
+        assert_eq!(
+            output["last_token_grant_failure"],
+            serde_json::json!({
+                "destination_host": "api.example.test",
+                "destination_port": 8443,
+                "failure": failure_json,
+            })
+        );
+        assert!(super::sandbox_to_json(&Sandbox::default())["last_token_grant_failure"].is_null());
 
-        assert_eq!(gateway_type_label(&gateways[0]), "cloud");
-        assert_eq!(gateway_type_label(&gateways[1]), "local");
-        assert_eq!(gateway_auth_label(&gateways[0]), "cloudflare_jwt");
-        assert_eq!(gateway_auth_label(&gateways[1]), "unknown");
-        assert!(header.contains("NAME"));
-        assert!(header.contains("ENDPOINT"));
-        assert!(header.contains("TYPE"));
-        assert!(header.contains("AUTH"));
-        assert!(items[0].contains("alpha"));
-        assert!(items[0].contains("https://edge.example.com"));
-        assert!(items[0].contains("cloud"));
-        assert!(items[0].contains("cloudflare_jwt"));
-        assert!(items[1].contains("local"));
-        assert!(items[1].contains("unknown"));
-        assert!(items[1].contains("http://127.0.0.1:8080"));
+        let unknown = super::endpoint_failure_to_json(&EndpointFailure {
+            domain: 99,
+            recovery_action: 99,
+            ..Default::default()
+        });
+        assert_eq!(unknown["domain"], "unknown");
+        assert_eq!(unknown["recovery_action"], "unspecified");
+    }
+
+    #[test]
+    fn endpoint_status_http_response_does_not_claim_a_successful_tool_call() {
+        let endpoint = EndpointStatus {
+            host: "tools.example.test".to_string(),
+            ports: vec![443],
+            path: "/mcp".to_string(),
+            last_result: EndpointResult::HttpResponseReceived as i32,
+            last_reported_time: Some("2026-09-05T11:01:00Z".parse().unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::endpoint_status_display_lines(&endpoint)[1],
+            "Last result: Server returned an HTTP response below 400."
+        );
+    }
+
+    #[test]
+    fn endpoint_status_structured_output_uses_stable_result_names() {
+        for (result, name) in [
+            (EndpointResult::Unspecified, "Unspecified"),
+            (EndpointResult::NoObservedExchange, "NoObservedExchange"),
+            (EndpointResult::HttpResponseReceived, "HttpResponseReceived"),
+            (EndpointResult::PolicyDenied, "PolicyDenied"),
+            (
+                EndpointResult::CredentialUnavailable,
+                "CredentialUnavailable",
+            ),
+            (EndpointResult::TlsFailed, "TlsFailed"),
+            (EndpointResult::TransportFailed, "TransportFailed"),
+            (EndpointResult::UpstreamRejected, "UpstreamRejected"),
+        ] {
+            let sandbox = Sandbox {
+                status: Some(SandboxStatus {
+                    endpoint_statuses: vec![EndpointStatus {
+                        last_result: result as i32,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                super::sandbox_to_json(&sandbox)["endpoint_statuses"][0]["last_result"],
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn sandbox_condition_display_leaves_lifecycle_conditions_unchanged() {
+        let ordinary = SandboxCondition {
+            r#type: "Ready".to_string(),
+            status: "True".to_string(),
+            reason: "DependenciesReady".to_string(),
+            message: "Supervisor session connected".to_string(),
+            transition_time: None,
+        };
+        assert_eq!(
+            super::sandbox_condition_display_lines(&ordinary),
+            vec!["Ready: True (DependenciesReady) - Supervisor session connected".to_string()]
+        );
+    }
+
+    fn log_line(
+        level: &str,
+        target: &str,
+        message: &str,
+        source: &str,
+        fields: &[(&str, &str)],
+    ) -> openshell_core::proto::SandboxLogLine {
+        openshell_core::proto::SandboxLogLine {
+            sandbox_id: "sb-1".to_string(),
+            event_time: openshell_core::time::timestamp_from_millis(1_234_567).ok(),
+            level: level.to_string(),
+            target: target.to_string(),
+            message: message.to_string(),
+            source: source.to_string(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn format_log_line_without_fields() {
+        let log = log_line("INFO", "openshell_server", "hello world", "sandbox", &[]);
+        assert_eq!(
+            format_log_line(&log),
+            "[1234.567] [sandbox] [INFO ] [openshell_server] hello world"
+        );
+    }
+
+    #[test]
+    fn format_log_line_empty_source_defaults_to_gateway() {
+        let log = log_line("WARN", "t", "msg", "", &[]);
+        assert_eq!(
+            format_log_line(&log),
+            "[1234.567] [gateway] [WARN ] [t] msg"
+        );
+    }
+
+    #[test]
+    fn format_log_line_pads_source_and_level() {
+        let log = log_line("OCSF", "ocsf", "NET:OPEN", "gateway", &[]);
+        assert_eq!(
+            format_log_line(&log),
+            "[1234.567] [gateway] [OCSF ] [ocsf] NET:OPEN"
+        );
+
+        let short_source = log_line("ERROR", "t", "m", "vm", &[]);
+        assert_eq!(
+            format_log_line(&short_source),
+            "[1234.567] [vm     ] [ERROR] [t] m"
+        );
+    }
+
+    #[test]
+    fn format_log_line_sorts_fields_alphabetically() {
+        let log = log_line(
+            "INFO",
+            "ocsf",
+            "CONNECT",
+            "sandbox",
+            &[("dst_port", "443"), ("action", "allow"), ("dst_host", "x")],
+        );
+        assert_eq!(
+            format_log_line(&log),
+            "[1234.567] [sandbox] [INFO ] [ocsf] CONNECT action=allow dst_host=x dst_port=443"
+        );
+    }
+
+    #[test]
+    fn format_log_line_keeps_empty_field_values() {
+        let log = log_line("INFO", "t", "m", "sandbox", &[("a", ""), ("b", "1")]);
+        assert_eq!(
+            format_log_line(&log),
+            "[1234.567] [sandbox] [INFO ] [t] m a= b=1"
+        );
+    }
+
+    #[test]
+    fn format_log_line_renders_empty_target_as_empty_brackets() {
+        let log = log_line("INFO", "", "m", "sandbox", &[]);
+        assert_eq!(format_log_line(&log), "[1234.567] [sandbox] [INFO ] [] m");
+    }
+
+    #[test]
+    fn format_log_line_zero_pads_millis() {
+        let mut log = log_line("INFO", "t", "m", "sandbox", &[]);
+        log.event_time = openshell_core::time::timestamp_from_millis(1_000_007).ok();
+        assert_eq!(format_log_line(&log), "[1000.007] [sandbox] [INFO ] [t] m");
+
+        log.event_time = None;
+        assert_eq!(format_log_line(&log), "[0.000] [sandbox] [INFO ] [t] m");
+    }
+
+    #[test]
+    fn format_log_line_preserves_message_verbatim() {
+        // OCSF shorthand must pass through unchanged.
+        let message = "NET:OPEN [MED] DENIED /usr/bin/curl(4711) -> api.example.com:443";
+        let log = log_line("OCSF", "ocsf", message, "sandbox", &[]);
+        assert!(format_log_line(&log).ends_with(message));
+    }
+
+    fn forward_data(bytes: &[u8]) -> TcpForwardFrame {
+        TcpForwardFrame {
+            payload: Some(openshell_core::proto::tcp_forward_frame::Payload::Data(
+                bytes.to_vec(),
+            )),
+        }
+    }
+
+    struct Relay {
+        client: tokio::io::DuplexStream,
+        to_gateway: tokio::sync::mpsc::Receiver<TcpForwardFrame>,
+        response: tokio::sync::mpsc::Sender<Result<TcpForwardFrame, Status>>,
+        task: tokio::task::JoinHandle<Result<(), ForwardTcpConnectionError>>,
+    }
+
+    fn start_relay() -> Relay {
+        let (client, local) = tokio::io::duplex(4096);
+        let (local_read, local_write) = tokio::io::split(local);
+        let (tx, to_gateway) = tokio::sync::mpsc::channel(16);
+        let (response, resp_rx) = tokio::sync::mpsc::channel(16);
+        let task = tokio::spawn(relay_local_socket(
+            local_read,
+            local_write,
+            tx,
+            tokio_stream::wrappers::ReceiverStream::new(resp_rx),
+        ));
+        Relay {
+            client,
+            to_gateway,
+            response,
+            task,
+        }
     }
 
     #[tokio::test]
-    async fn http_health_check_supports_plain_http_endpoints() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
-        let addr = listener.local_addr().expect("listener addr");
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept connection");
-            let mut buf = [0_u8; 1024];
-            let _ = stream.read(&mut buf).expect("read request");
-            let response = concat!(
-                "HTTP/1.1 200 OK\r\n",
-                "Content-Length: 2\r\n",
-                "Content-Type: text/plain\r\n",
-                "Connection: close\r\n\r\n",
-                "ok"
-            );
-            stream
-                .write_all(response.as_bytes())
-                .expect("write response");
-        });
+    async fn relay_keeps_client_upload_after_target_half_close() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let status = http_health_check(&format!("http://{addr}"), &TlsOptions::default())
+        let mut relay = start_relay();
+        relay
+            .response
+            .send(Ok(forward_data(b"ready")))
             .await
-            .expect("health check");
+            .unwrap();
+        drop(relay.response);
 
-        server.join().expect("server thread");
-        assert_eq!(status, Some(StatusCode::OK));
+        let mut greeting = [0u8; 5];
+        relay.client.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(&greeting, b"ready");
+
+        relay.client.write_all(b"upload").await.unwrap();
+        relay.client.shutdown().await.unwrap();
+
+        let mut uploaded = Vec::new();
+        while let Some(frame) = relay.to_gateway.recv().await {
+            if let Some(openshell_core::proto::tcp_forward_frame::Payload::Data(data)) =
+                frame.payload
+            {
+                uploaded.extend(data);
+            }
+        }
+        assert_eq!(uploaded, b"upload");
+        relay.task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_half_closes_local_socket_when_target_closes() {
+        use tokio::io::AsyncReadExt;
+
+        let mut relay = start_relay();
+        relay.response.send(Ok(forward_data(b"bye"))).await.unwrap();
+        drop(relay.response);
+
+        let mut received = Vec::new();
+        relay.client.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, b"bye");
+
+        drop(relay.client);
+        relay.task.await.unwrap().unwrap();
+    }
+
+    use std::io::Write as _;
+    use std::time::{Duration, Instant};
+
+    fn exec_stdin_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    #[test]
+    fn piped_stdin_that_closes_quickly_goes_in_one_request() {
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        writer.write_all(b"hi\n").unwrap();
+        drop(writer);
+        let collected = exec_stdin_runtime().block_on(super::collect_piped_stdin(
+            super::spawn_piped_stdin_reader(reader),
+            Duration::from_secs(5),
+            super::MAX_EXEC_STDIN_BYTES,
+        ));
+        match collected.expect("collect") {
+            super::PipedStdin::Complete(prefix) => assert_eq!(prefix, b"hi\n"),
+            super::PipedStdin::Open { .. } => panic!("closed pipe must complete"),
+        }
+    }
+
+    #[test]
+    fn piped_stdin_that_stays_open_does_not_block_the_command() {
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        writer.write_all(b"early").unwrap();
+        let grace = Duration::from_millis(100);
+        let started = Instant::now();
+        let runtime = exec_stdin_runtime();
+        let collected = runtime.block_on(super::collect_piped_stdin(
+            super::spawn_piped_stdin_reader(reader),
+            grace,
+            super::MAX_EXEC_STDIN_BYTES,
+        ));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= grace, "must wait the grace period: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "must not wait for EOF: {elapsed:?}"
+        );
+        let super::PipedStdin::Open { prefix, mut rest } = collected.expect("collect") else {
+            panic!("an open pipe must start the command before EOF");
+        };
+        assert_eq!(prefix, b"early");
+        // The remainder keeps flowing after the command has started.
+        writer.write_all(b"late").unwrap();
+        drop(writer);
+        let next = runtime
+            .block_on(rest.recv())
+            .expect("late chunk")
+            .expect("read");
+        assert_eq!(next, b"late");
+        assert!(
+            runtime.block_on(rest.recv()).is_none(),
+            "EOF closes the channel"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn piped_stdin_left_nonblocking_by_another_process_still_streams() {
+        // Processes that inherit the same stdin share one open file
+        // description, so any of them can make it nonblocking for all. A
+        // read with no input yet then fails with EAGAIN instead of waiting.
+        use std::os::fd::AsRawFd as _;
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        nix::fcntl::fcntl(
+            reader.as_raw_fd(),
+            nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
+        )
+        .expect("make the shared pipe nonblocking");
+        let runtime = exec_stdin_runtime();
+        let collected = runtime.block_on(super::collect_piped_stdin(
+            super::spawn_piped_stdin_reader(reader),
+            Duration::from_millis(100),
+            super::MAX_EXEC_STDIN_BYTES,
+        ));
+        let super::PipedStdin::Open { prefix, mut rest } = collected.expect("collect") else {
+            panic!("an open pipe must start the command before EOF");
+        };
+        assert!(prefix.is_empty());
+        writer.write_all(b"late").unwrap();
+        drop(writer);
+        let next = runtime
+            .block_on(rest.recv())
+            .expect("late chunk")
+            .expect("read");
+        assert_eq!(next, b"late");
+        assert!(
+            runtime.block_on(rest.recv()).is_none(),
+            "EOF closes the channel"
+        );
+    }
+
+    #[test]
+    fn piped_stdin_over_the_limit_is_rejected_with_the_upload_hint() {
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        writer.write_all(&[0u8; 8]).unwrap();
+        drop(writer);
+        let error = exec_stdin_runtime()
+            .block_on(super::collect_piped_stdin(
+                super::spawn_piped_stdin_reader(reader),
+                Duration::from_secs(5),
+                4,
+            ))
+            .err()
+            .expect("over the limit must fail");
+        assert!(error.to_string().contains("sandbox upload"), "{error}");
+    }
+
+    #[test]
+    fn forward_requires_session_token_matches_only_the_legacy_gateway_error() {
+        assert!(forward_requires_session_token(&Status::unauthenticated(
+            "authorization_token is required for ForwardTcp"
+        )));
+        assert!(!forward_requires_session_token(&Status::unauthenticated(
+            "SSH session token not found"
+        )));
+        assert!(!forward_requires_session_token(&Status::permission_denied(
+            "authorization_token is required for ForwardTcp"
+        )));
     }
 }

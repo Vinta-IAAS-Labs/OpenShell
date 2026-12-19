@@ -1,0 +1,160 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Prepare Integration Inputs
+
+on:
+  workflow_call:
+    inputs:
+      artifact-run-id:
+        description: Workflow run containing the candidate artifacts
+        required: false
+        type: string
+        default: ""
+      source-sha:
+        description: Candidate source revision; defaults to the artifact run head SHA
+        required: false
+        type: string
+        default: ""
+      test-inputs-artifact-name:
+        description: Prebuilt test archives, test workload images, and Helm chart; built here when empty
+        required: false
+        type: string
+        default: ""
+      kubernetes-driver:
+        description: Include the standalone Kubernetes compute driver (the openshell-driver-kubernetes artifact) for the installers that run it as an external driver
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      source_sha:
+        description: Source revision of the candidate artifacts
+        value: ${{ jobs.prepare.outputs.source_sha }}
+      integration_inputs_artifact_id:
+        description: Immutable ID of the prepared integration inputs artifact
+        value: ${{ jobs.prepare.outputs.integration_inputs_artifact_id }}
+
+permissions:
+  actions: read
+  contents: read
+  packages: read
+
+jobs:
+  prepare:
+    name: Prepare tmachine inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      source_sha: ${{ steps.artifact-run.outputs.source_sha }}
+      integration_inputs_artifact_id: ${{ steps.upload-integration-inputs.outputs.artifact-id }}
+    steps:
+      - name: Resolve artifact run
+        id: artifact-run
+        env:
+          ARTIFACT_RUN_ID: ${{ inputs['artifact-run-id'] || github.run_id }}
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs['source-sha'] }}
+        run: |
+          if [ -z "${SOURCE_SHA}" ]; then
+            SOURCE_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${ARTIFACT_RUN_ID}" --jq .head_sha)
+          fi
+          echo "source_sha=${SOURCE_SHA}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.artifact-run.outputs.source_sha }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-nix
+        if: inputs['test-inputs-artifact-name'] == ''
+
+      - name: Download CLI artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: openshell-x86_64-unknown-linux-musl
+          path: artifacts/binaries/x86_64-unknown-linux-musl
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs['artifact-run-id'] || github.run_id }}
+
+      - name: Download gateway artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: openshell-gateway-x86_64-unknown-linux-gnu
+          path: artifacts/binaries/x86_64-unknown-linux-gnu
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs['artifact-run-id'] || github.run_id }}
+
+      - name: Download Kubernetes driver artifact
+        if: inputs['kubernetes-driver']
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: openshell-driver-kubernetes-x86_64-unknown-linux-gnu
+          path: artifacts/binaries/x86_64-unknown-linux-gnu
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs['artifact-run-id'] || github.run_id }}
+
+      - uses: ./.github/actions/load-e2e-images
+        with:
+          platform-arch: amd64
+          run-id: ${{ inputs['artifact-run-id'] }}
+          images: gateway sandbox supervisor${{ hashFiles('crates/openshell-service-router-envoy/Cargo.toml') != '' && ' service-router-envoy' || '' }}
+
+      - name: Export OpenShell images
+        env:
+          IMAGE_TAG: ${{ steps.artifact-run.outputs.source_sha }}
+        run: |
+          mkdir -p artifacts/images
+
+          docker tag "ghcr.io/ai-openshell/openshell/gateway:${IMAGE_TAG}" openshell/gateway:tmachine
+          docker save --output artifacts/images/openshell-gateway-tmachine.tar openshell/gateway:tmachine
+
+          docker tag "ghcr.io/ai-openshell/openshell/sandbox:${IMAGE_TAG}" openshell/sandbox:tmachine
+          docker save --output artifacts/images/openshell-sandbox-tmachine.tar openshell/sandbox:tmachine
+
+          docker tag "ghcr.io/ai-openshell/openshell/supervisor:${IMAGE_TAG}" openshell/supervisor:tmachine
+          docker save --output artifacts/images/openshell-supervisor-tmachine.tar openshell/supervisor:tmachine
+
+          if [ -f crates/openshell-service-router-envoy/Cargo.toml ]; then
+            docker tag "ghcr.io/ai-openshell/openshell/service-router-envoy:${IMAGE_TAG}" quay.io/ai-openshell/service-router-envoy:tmachine
+            docker save --output artifacts/images/openshell-service-router-envoy-tmachine.tar quay.io/ai-openshell/service-router-envoy:tmachine
+          fi
+
+      - name: Download test inputs
+        if: inputs['test-inputs-artifact-name'] != ''
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs['test-inputs-artifact-name'] }}
+          path: artifacts
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs['artifact-run-id'] || github.run_id }}
+
+      - name: Build test archives
+        if: inputs['test-inputs-artifact-name'] == ''
+        run: |
+          # Retry dependency preparation, then generate artifacts once.
+          nix build --no-link .#build-artifacts-test-archives || nix build --no-link .#build-artifacts-test-archives
+          nix run .#build-artifacts-test-archives
+
+      - name: Build test workload images
+        if: inputs['test-inputs-artifact-name'] == ''
+        run: |
+          # Retry dependency preparation, then generate artifacts once.
+          nix build --no-link .#build-artifacts-test-images || nix build --no-link .#build-artifacts-test-images
+          nix run .#build-artifacts-test-images
+
+      - name: Package Helm chart
+        if: inputs['test-inputs-artifact-name'] == ''
+        run: |
+          # Retry dependency preparation, then generate artifacts once.
+          nix build --no-link .#build-artifacts-helm || nix build --no-link .#build-artifacts-helm
+          nix run .#build-artifacts-helm
+
+      - name: Upload integration inputs
+        id: upload-integration-inputs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: openshell-tmachine-inputs
+          path: artifacts
+          compression-level: 0
+          retention-days: 5
+          if-no-files-found: error

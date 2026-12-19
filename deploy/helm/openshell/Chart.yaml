@@ -2,8 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 apiVersion: v2
+# Chart name determines the OCI artifact name: quay.io/ai-openshell/charts/openshell:<version>
 name: openshell
 description: runtime environment for autonomous agents
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+# version and appVersion are patched to the release semver by CI before helm package.
+# appVersion doubles as the default image tag (image.tag defaults to appVersion when
+# empty), so a released chart pulls matching gateway, sandbox, supervisor, and proxy images.
+version: 0.0.0
+appVersion: "0.0.0"

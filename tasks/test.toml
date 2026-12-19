@@ -5,41 +5,157 @@
 
 [test]
 description = "Run all tests (Rust + Python)"
-depends = ["test:rust", "test:python"]
+depends = [
+  "test:rust",
+  "test:python-scripts",
+  "test:sbom",
+  "test:install-sh",
+  "test:build-env",
+  "test:postgres-runner",
+  "test:qualification-summary",
+  "test:codex-security-release-range",
+  "test:codex-security-diagnostics",
+  "test:docs-website",
+  "test:docs-nav",
+  "test:maintainer-approval",
+  "test:cargo-lockfile-alignment",
+  "test:review-readiness",
+  "test:stale-closure",
+  "test:labeling-agent",
+]
 
-[e2e]
-description = "Run all end-to-end tests (Rust + Python)"
-depends = ["e2e:rust", "e2e:python"]
+["test:gator"]
+description = "Test the Gator guarded tools and shared sandbox runtime"
+run = [
+  "for test in .agents/agents/gator/tests/*_test.sh; do bash \"$test\" || exit; done",
+  "bash scripts/agents/run_test.sh",
+  "bash scripts/agents/refresh_test.sh",
+  "bash scripts/agents/image_test.sh",
+  "bash scripts/agents/runtime/launch_test.sh",
+  "bash scripts/agents/runtime/supervisor_test.sh",
+  "bash scripts/agents/runtime/harnesses/codex/exec_test.sh",
+]
+hide = true
 
-["e2e:gpu"]
-description = "Run GPU end-to-end tests"
-depends = ["e2e:python:gpu"]
+["test:cargo-lockfile-alignment"]
+description = "Test the Cargo lockfile alignment check"
+run = "uv run --no-project --with pytest pytest tasks/scripts/check_cargo_lockfile_alignment_test.py"
+
+["test:docs-website"]
+description = "Test the docs-website sync script"
+# --no-project skips installing the OpenShell package; --with supplies the test
+# dependencies and the script's runtime dependency, which live outside the project env.
+run = "uv run --no-project --with pytest --with pytest-asyncio --with pyyaml pytest tasks/scripts/sync_docs_website_test.py"
+
+["test:docs-nav"]
+description = "Test the docs navigation check"
+run = "uv run --no-project --with pytest --with pytest-asyncio --with pyyaml pytest tasks/scripts/check_docs_nav_test.py"
+
+["test:sbom"]
+description = "Run SBOM tooling tests"
+run = "uv run --no-project --with pytest pytest -o \"python_files=*_test.py\" deploy/sbom/"
+hide = true
+
+["test:install-sh"]
+description = "Run focused install.sh shell tests"
+run = "tasks/scripts/test-install-sh.sh"
+run_windows = "echo Skipping test:install-sh: Linux glibc installer tests do not apply on Windows."
+hide = true
+
+["test:build-env"]
+description = "Run build-env.sh helper shell tests"
+run = "tasks/scripts/test-build-env.sh"
+run_windows = "echo Skipping test:build-env: the Unix build-env.sh helper does not apply on Windows."
+hide = true
+
+["test:qualification-summary"]
+description = "Test release qualification summary generation"
+run = "tasks/scripts/test-qualification-summary.sh"
+run_windows = "echo Skipping test:qualification-summary: the release workflow runs on Unix hosts."
+hide = true
+
+["test:codex-security-release-range"]
+description = "Test Codex Security release-range resolution"
+run = "uv run --no-project --with pytest pytest -o \"python_files=*_test.py\" tasks/scripts/codex_security_range_test.py"
+hide = true
+
+["test:codex-security-diagnostics"]
+description = "Test public Codex Security diagnostics and sensitive-data filtering"
+run = "uv run --no-project --with pytest pytest tasks/scripts/codex_security_diagnostics_test.py"
+hide = true
+
+["test:maintainer-approval"]
+description = "Test the maintainer approval gate and change-alert tools"
+run = "uv run --no-project --with pytest --with pyyaml pytest -o \"python_files=*_test.py\" tasks/scripts/check_maintainer_approval_test.py tasks/scripts/alert_maintainer_change_test.py tasks/scripts/check_frozen_paths_test.py"
+hide = true
+
+["test:review-readiness"]
+description = "Test PR review readiness and reviewer reconciliation"
+run = [
+  "uv run --no-project python -m unittest discover -s tasks/scripts -p check_review_readiness_test.py",
+  "uv run --no-project python -m unittest discover -s tasks/scripts -p check_reviewer_collaborators_test.py",
+]
+hide = true
+
+["test:stale-closure"]
+description = "Test stale closure provenance"
+env.PYTHONPATH = ".agents/agents/labeler/bin:tasks/scripts"
+run = "uv run --no-project python -m unittest discover -s tasks/scripts -p stale_closure_test.py"
+hide = true
+
+["test:labeling-agent"]
+description = "Test the labeler offline"
+env.PYTHONPATH = ".agents/agents/labeler:.agents/agents/labeler/bin:tasks/scripts"
+run = "uv run --no-project python -m unittest discover -s .agents/agents/labeler/tests -p '*_test.py'"
+hide = true
+
+["e2e:workloads:build"]
+description = "Build local GPU workload test images and manifest"
+run = "bash tasks/scripts/e2e-gpu-build-images.sh"
 
 ["test:rust"]
 description = "Run Rust tests"
-run = "cargo test --workspace"
+depends = ["rust:lockfiles:check"]
+env = { OPENSHELL_TELEMETRY_ENABLED = "false" }
+run = [
+  # Prove the facade contract without the default backend's compiled features.
+  "cargo test -p openshell-crypto --no-default-features --test independent_backend",
+  # Run the workspace once without openshell-server so we can run that crate
+  # with test-only helpers enabled.
+  "cargo test --workspace --exclude openshell-server --features experimental",
+  "cargo test -p openshell-server --features test-support,experimental",
+  "cargo nextest run --config-file .config/nextest.toml --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml",
+  "cargo nextest run --config-file .config/nextest.toml --manifest-path tests/testkit/Cargo.toml",
+  "cargo nextest run --config-file .config/nextest.toml --manifest-path tests/tmachine/Cargo.toml",
+  "cargo nextest run --config-file .config/nextest.toml --manifest-path tests/runner/Cargo.toml",
+  "cargo nextest run --config-file .config/nextest.toml --manifest-path tests/support/Cargo.toml",
+  "tasks/scripts/check-conformance-program.sh",
+]
+run_windows = "powershell -NoProfile -ExecutionPolicy Bypass -File tasks/scripts/windows-msvc.ps1 test-precommit native"
 hide = true
 
-["test:python"]
-description = "Run Python tests"
-depends = ["python:proto"]
-env = { UV_NO_SYNC = "1" }
-run = "uv run pytest python/"
+["test:rust:postgres"]
+description = "Run PostgreSQL-backed openshell-server tests against OPENSHELL_TEST_POSTGRES_URL or a disposable Docker/Podman PostgreSQL container"
+run = "tasks/scripts/run-postgres-tests.sh"
+run_windows = "echo Skipping test:rust:postgres: PostgreSQL integration tests need a Linux or macOS container engine."
+
+["test:rust:postgres:bench"]
+description = "Run the load-sensitive bench_postgres_* capacity checks that test:rust:postgres and CI skip"
+env = { OPENSHELL_TEST_POSTGRES_PREFIX = "bench_postgres_" }
+run = "tasks/scripts/run-postgres-tests.sh"
+run_windows = "echo Skipping test:rust:postgres:bench: PostgreSQL integration tests need a Linux or macOS container engine."
+
+["test:postgres-runner"]
+description = "Test PostgreSQL test runner database and prefix selection without a database or container engine"
+run = "tasks/scripts/test-postgres-test-runner.sh"
+run_windows = "echo Skipping test:postgres-runner: the Unix PostgreSQL test runner does not apply on Windows."
 hide = true
 
-["e2e:rust"]
-description = "Run Rust CLI e2e tests (requires a running cluster)"
-depends = ["cluster"]
-run = ["cargo build -p openshell-cli", "cargo test --manifest-path e2e/rust/Cargo.toml --features e2e"]
+["test:python-scripts"]
+description = "Test the release, test-guest gateway config, and license header tooling"
+run = "uv run --no-project --with pytest --with pyyaml pytest -o \"python_files=*_test.py\" tasks/scripts/release_formula_test.py tasks/scripts/release_tooling_test.py tasks/scripts/check_proto_compatibility_test.py nix/test-guest/gateway_config_test.py scripts/update_license_headers_test.py"
+hide = true
 
-["e2e:python"]
-description = "Run Python e2e tests (E2E_PARALLEL=N or 'auto'; default 5)"
-depends = ["python:proto", "cluster"]
-env = { UV_NO_SYNC = "1", PYTHONPATH = "python" }
-run = "uv run pytest -o python_files='test_*.py' -m 'not gpu' -n ${E2E_PARALLEL:-5} e2e/python"
-
-["e2e:python:gpu"]
-description = "Run Python GPU e2e tests"
-depends = ["python:proto", "cluster"]
-env = { UV_NO_SYNC = "1", PYTHONPATH = "python" }
-run = "uv run pytest -o python_files='test_*.py' -m gpu -n ${E2E_PARALLEL:-1} e2e/python"
+["e2e:cedar"]
+description = "Run the focused Cedar suite against an already running development gateway and supervisor"
+run = "bash e2e/cedar/test.sh"

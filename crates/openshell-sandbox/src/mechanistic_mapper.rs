@@ -12,8 +12,10 @@
 //! The LLM-powered `PolicyAdvisor` (issue #205) wraps and enriches these
 //! mechanistic proposals with context-aware rationale and smarter grouping.
 
+use openshell_core::net::{is_always_blocked_ip, is_internal_ip, is_known_metadata_hostname};
 use openshell_core::proto::{
-    DenialSummary, L7Allow, L7Rule, NetworkBinary, NetworkEndpoint, NetworkPolicyRule, PolicyChunk,
+    DenialSummary, L7Allow, L7Rule, NetworkBinary, NetworkEndpoint, NetworkEnforcementMode,
+    NetworkPolicyRule, PolicyChunk,
 };
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -47,12 +49,15 @@ const WELL_KNOWN_PORTS: &[(u16, &str)] = &[
 /// single binary. This produces one proposal per binary so each
 /// `(sandbox_id, host, port, binary)` maps to exactly one DB row.
 ///
-/// When a host resolves to a private IP (RFC 1918, loopback, link-local),
-/// the proposed endpoint includes `allowed_ips` so the proxy's SSRF override
-/// accepts the connection. Public IPs do not need `allowed_ips`.
+/// Proposals never include `allowed_ips`. If the user applies a proposed rule
+/// and the host resolves to a private IP, the proxy's SSRF defense will deny
+/// the connection. That SSRF denial flows back through the aggregator, and the
+/// user can then explicitly add `allowed_ips` to their policy. This two-step
+/// flow avoids DNS resolution in the mapper, which would leak the denied
+/// hostname via DNS even though the connection was blocked. See #1169.
 ///
 /// Returns an empty vec if there are no actionable denials.
-pub async fn generate_proposals(summaries: &[DenialSummary]) -> Vec<PolicyChunk> {
+pub fn generate_proposals(summaries: &[DenialSummary]) -> Vec<PolicyChunk> {
     // Group denials by (host, port, binary).
     let mut groups: HashMap<(String, u32, String), Vec<&DenialSummary>> = HashMap::new();
 
@@ -80,8 +85,14 @@ pub async fn generate_proposals(summaries: &[DenialSummary]) -> Vec<PolicyChunk>
 
         for denial in denials {
             total_count += denial.count;
-            first_seen_ms = first_seen_ms.min(denial.first_seen_ms);
-            last_seen_ms = last_seen_ms.max(denial.last_seen_ms);
+            if let Some(timestamp) = denial.first_seen_time.as_ref() {
+                first_seen_ms = first_seen_ms
+                    .min(openshell_core::time::timestamp_to_millis(timestamp).unwrap_or(i64::MAX));
+            }
+            if let Some(timestamp) = denial.last_seen_time.as_ref() {
+                last_seen_ms = last_seen_ms
+                    .max(openshell_core::time::timestamp_to_millis(timestamp).unwrap_or_default());
+            }
             if denial.denial_stage == "ssrf" {
                 is_ssrf = true;
             }
@@ -101,10 +112,19 @@ pub async fn generate_proposals(summaries: &[DenialSummary]) -> Vec<PolicyChunk>
             }
         }
 
-        // Resolve the host and check if any IP is private. When a host
-        // resolves to private IP space, the proxy requires `allowed_ips` as an
-        // explicit SSRF override. Public IPs don't need this.
-        let allowed_ips = resolve_allowed_ips_if_private(host, *port).await;
+        // Skip proposals for always-blocked destinations (loopback,
+        // link-local, unspecified, and known metadata hostnames). These would
+        // be denied at runtime regardless of policy, producing an infinite
+        // proposal loop in the TUI.
+        if is_always_blocked_destination(host) {
+            tracing::info!(
+                host,
+                port,
+                "Skipped proposal for always-blocked destination \
+                 (SSRF hardening — loopback/link-local/unspecified/metadata)"
+            );
+            continue;
+        }
 
         // Build proposed NetworkPolicyRule.
         let l7_rules = build_l7_rules(&l7_methods);
@@ -114,10 +134,9 @@ pub async fn generate_proposals(summaries: &[DenialSummary]) -> Vec<PolicyChunk>
                 port: *port,
                 ports: vec![*port],
                 protocol: "rest".to_string(),
-                tls: "terminate".to_string(),
-                enforcement: "enforce".to_string(),
+                enforcement: NetworkEnforcementMode::Enforce as i32,
                 rules: l7_rules,
-                allowed_ips: allowed_ips.clone(),
+                advisor_proposed: true,
                 ..Default::default()
             }
         } else {
@@ -125,7 +144,7 @@ pub async fn generate_proposals(summaries: &[DenialSummary]) -> Vec<PolicyChunk>
                 host: host.clone(),
                 port: *port,
                 ports: vec![*port],
-                allowed_ips: allowed_ips.clone(),
+                advisor_proposed: true,
                 ..Default::default()
             }
         };
@@ -135,7 +154,6 @@ pub async fn generate_proposals(summaries: &[DenialSummary]) -> Vec<PolicyChunk>
         } else {
             vec![NetworkBinary {
                 path: binary.clone(),
-                ..Default::default()
             }]
         };
 
@@ -164,15 +182,6 @@ pub async fn generate_proposals(summaries: &[DenialSummary]) -> Vec<PolicyChunk>
             .map(|(_, name)| format!(" ({name})"))
             .unwrap_or_default();
 
-        let private_ip_note = if !allowed_ips.is_empty() {
-            format!(
-                " Host resolves to private IP ({}); allowed_ips included for SSRF override.",
-                allowed_ips.join(", ")
-            )
-        } else {
-            String::new()
-        };
-
         // Note: hit_count in the DB accumulates across flush cycles, so we
         // don't bake a denial count into the rationale text (it would go stale).
         let rationale = if has_l7 && !l7_methods.is_empty() {
@@ -180,13 +189,13 @@ pub async fn generate_proposals(summaries: &[DenialSummary]) -> Vec<PolicyChunk>
             format!(
                 "Allow {binary_list} to connect to {host}:{port}{port_name} \
                  with L7 inspection. \
-                 Allowed paths: {}.{private_ip_note}",
+                 Allowed paths: {}.",
                 paths.join(", ")
             )
         } else {
             format!(
                 "Allow {binary_list} to connect to \
-                 {host}:{port}{port_name}.{private_ip_note}"
+                 {host}:{port}{port_name}."
             )
         };
 
@@ -208,14 +217,17 @@ pub async fn generate_proposals(summaries: &[DenialSummary]) -> Vec<PolicyChunk>
             security_notes,
             confidence,
             denial_summary_ids: vec![],
-            created_at_ms: 0, // Set by gateway on persist
-            decided_at_ms: 0,
+            created_time: None, // Set by gateway on persist
+            decided_time: None,
             stage,
             supersedes_chunk_id: String::new(),
-            hit_count: total_count as i32,
-            first_seen_ms,
-            last_seen_ms,
+            hit_count: total_count.cast_signed(),
+            first_seen_time: openshell_core::time::timestamp_from_millis(first_seen_ms).ok(),
+            last_seen_time: openshell_core::time::timestamp_from_millis(last_seen_ms).ok(),
             binary: binary.clone(),
+            validation_result: String::new(),
+            rejection_reason: String::new(),
+            ..Default::default()
         });
     }
 
@@ -276,18 +288,20 @@ fn generate_security_notes(host: &str, port: u16, is_ssrf: bool) -> String {
     if is_ssrf {
         notes.push(
             "This connection was blocked by SSRF protection. \
-             Allowing it bypasses internal-IP safety checks."
+             Private IP access requires an explicit `allowed_ips` policy entry."
                 .to_string(),
         );
     }
 
-    // Check for private IP patterns in the host.
-    if host.starts_with("10.")
-        || host.starts_with("172.")
-        || host.starts_with("192.168.")
-        || host == "localhost"
-        || host.starts_with("127.")
-    {
+    // Flag destinations that are an internal/private address. Parse the host as
+    // an IP literal and defer to the canonical RFC-accurate classifier
+    // (openshell-core net::is_internal_ip) rather than naive string prefixes:
+    // `starts_with("172.")` wrongly matched 172.0-15 / 172.32-255 (RFC 1918 is
+    // only 172.16.0.0/12) and missed CGNAT (100.64.0.0/10), IPv6 ULA, etc. The
+    // "localhost" hostname is not an IP literal, so it is checked separately.
+    // See #1777.
+    let resolves_internal = host.parse::<IpAddr>().is_ok_and(is_internal_ip);
+    if resolves_internal || host == "localhost" {
         notes.push(format!(
             "Destination '{host}' appears to be an internal/private address."
         ));
@@ -322,22 +336,26 @@ fn generate_security_notes(host: &str, port: u16, is_ssrf: bool) -> String {
 /// Falls back to the exact observed path when no pattern applies.
 fn build_l7_rules(samples: &HashMap<(String, String), u32>) -> Vec<L7Rule> {
     // Deduplicate after generalisation.
-    let mut seen: HashMap<(String, String), ()> = HashMap::new();
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     let mut rules = Vec::new();
 
     for (method, path) in samples.keys() {
         let generalised = generalise_path(path);
         let key = (method.clone(), generalised.clone());
-        if seen.contains_key(&key) {
+        if !seen.insert(key) {
             continue;
         }
-        seen.insert(key, ());
 
         rules.push(L7Rule {
             allow: Some(L7Allow {
                 method: method.clone(),
                 path: generalised,
                 command: String::new(),
+                query: HashMap::new(),
+                operation_type: String::new(),
+                operation_name: String::new(),
+                fields: Vec::new(),
+                params: HashMap::new(),
             }),
         });
     }
@@ -390,7 +408,7 @@ fn looks_like_id(segment: &str) -> bool {
         return true;
     }
     // UUID-ish (contains dashes, 32+ hex chars)
-    let hex_only: String = segment.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let hex_only: String = segment.chars().filter(char::is_ascii_hexdigit).collect();
     if hex_only.len() >= 24 && segment.contains('-') {
         return true;
     }
@@ -406,75 +424,19 @@ fn short_binary_name(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
-/// Check if an IP address is in private/internal space.
+/// Check if a destination host is always-blocked.
 ///
-/// Matches the same ranges as the proxy's `is_internal_ip`: loopback,
-/// RFC 1918 private, link-local (IPv4), plus loopback, link-local, and
-/// ULA (IPv6). IPv4-mapped IPv6 addresses are unwrapped and checked.
-fn is_internal_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-        IpAddr::V6(v6) => {
-            if v6.is_loopback() {
-                return true;
-            }
-            // fe80::/10 — IPv6 link-local
-            if (v6.segments()[0] & 0xffc0) == 0xfe80 {
-                return true;
-            }
-            // fc00::/7 — IPv6 unique local addresses (ULA)
-            if (v6.segments()[0] & 0xfe00) == 0xfc00 {
-                return true;
-            }
-            // Check IPv4-mapped IPv6 (::ffff:x.x.x.x)
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.is_loopback() || v4.is_private() || v4.is_link_local();
-            }
-            false
-        }
+/// For literal IP hosts, checks against [`is_always_blocked_ip`].
+/// For hostnames, checks well-known loopback and cloud metadata names.
+/// For other hostnames, returns false (DNS may resolve to anything).
+fn is_always_blocked_destination(host: &str) -> bool {
+    // Check literal IP addresses
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return is_always_blocked_ip(ip);
     }
-}
-
-/// Resolve a hostname and return the IPs as `allowed_ips` strings only if any
-/// resolved address is in private IP space.
-///
-/// When a host resolves entirely to public IPs, the proxy doesn't need
-/// `allowed_ips` — it passes public traffic through after the OPA check.
-/// When any resolved IP is private/internal, the proxy requires `allowed_ips`
-/// as an explicit SSRF override, so the mapper includes them.
-///
-/// Returns an empty vec for public hosts or on DNS resolution failure.
-async fn resolve_allowed_ips_if_private(host: &str, port: u32) -> Vec<String> {
-    let addr = format!("{host}:{port}");
-    let addrs = match tokio::net::lookup_host(&addr).await {
-        Ok(addrs) => addrs.collect::<Vec<_>>(),
-        Err(e) => {
-            tracing::warn!(host, port, error = %e, "DNS resolution failed for allowed_ips check");
-            return Vec::new();
-        }
-    };
-
-    if addrs.is_empty() {
-        tracing::warn!(host, port, "DNS resolution returned no addresses");
-        return Vec::new();
-    }
-
-    let has_private = addrs.iter().any(|a| is_internal_ip(a.ip()));
-    if !has_private {
-        return Vec::new();
-    }
-
-    // Host has private IPs — include all resolved IPs in allowed_ips.
-    let mut ips: Vec<String> = addrs.iter().map(|a| a.ip().to_string()).collect();
-    ips.sort();
-    ips.dedup();
-    tracing::debug!(
-        host,
-        port,
-        ?ips,
-        "Host resolves to private IP; adding allowed_ips"
-    );
-    ips
+    // Check well-known loopback hostnames
+    let host_lc = host.to_lowercase();
+    host_lc == "localhost" || host_lc == "localhost." || is_known_metadata_hostname(host)
 }
 
 #[cfg(test)]
@@ -510,14 +472,37 @@ mod tests {
         assert!(notes.contains("SSRF"));
     }
 
-    #[tokio::test]
-    async fn test_generate_proposals_empty() {
-        let proposals = generate_proposals(&[]).await;
+    #[test]
+    fn test_security_notes_internal_ip_uses_canonical_classifier() {
+        // RFC 1918 is 172.16.0.0/12 only: the old starts_with("172.") prefix
+        // wrongly flagged 172.15/172.32 and missed CGNAT (100.64.0.0/10). #1777.
+        assert!(generate_security_notes("172.16.0.1", 80, false).contains("internal/private"));
+        assert!(!generate_security_notes("172.15.0.1", 80, false).contains("internal/private"));
+        assert!(!generate_security_notes("172.32.0.1", 80, false).contains("internal/private"));
+        assert!(generate_security_notes("100.64.0.1", 80, false).contains("internal/private"));
+        assert!(generate_security_notes("10.0.0.1", 80, false).contains("internal/private"));
+        assert!(generate_security_notes("192.168.1.1", 80, false).contains("internal/private"));
+        assert!(generate_security_notes("127.0.0.1", 80, false).contains("internal/private"));
+        assert!(generate_security_notes("localhost", 80, false).contains("internal/private"));
+        assert!(!generate_security_notes("8.8.8.8", 80, false).contains("internal/private"));
+        // Hostnames that merely start with a private-range prefix must NOT be
+        // flagged: classification parses an IP literal, not a string prefix. #1824.
+        assert!(!generate_security_notes("10.example.com", 80, false).contains("internal/private"));
+        assert!(
+            !generate_security_notes("172.example.com", 80, false).contains("internal/private")
+        );
+        // IPv6 ULA (fc00::/7, RFC 4193) is internal/private.
+        assert!(generate_security_notes("fd00::1", 80, false).contains("internal/private"));
+    }
+
+    #[test]
+    fn test_generate_proposals_empty() {
+        let proposals = generate_proposals(&[]);
         assert!(proposals.is_empty());
     }
 
-    #[tokio::test]
-    async fn test_generate_proposals_basic() {
+    #[test]
+    fn test_generate_proposals_basic() {
         let summaries = vec![DenialSummary {
             sandbox_id: "test".to_string(),
             host: "api.example.com".to_string(),
@@ -525,8 +510,8 @@ mod tests {
             binary: "/usr/bin/curl".to_string(),
             ancestors: vec![],
             deny_reason: "no matching policy".to_string(),
-            first_seen_ms: 1000,
-            last_seen_ms: 2000,
+            first_seen_time: openshell_core::time::timestamp_from_millis(1000).ok(),
+            last_seen_time: openshell_core::time::timestamp_from_millis(2000).ok(),
             count: 5,
             suppressed_count: 0,
             total_count: 5,
@@ -538,7 +523,7 @@ mod tests {
             l7_inspection_active: false,
         }];
 
-        let proposals = generate_proposals(&summaries).await;
+        let proposals = generate_proposals(&summaries);
         assert_eq!(proposals.len(), 1);
         assert_eq!(proposals[0].rule_name, "allow_api_example_com_443");
         assert!(proposals[0].proposed_rule.is_some());
@@ -549,20 +534,18 @@ mod tests {
         assert_eq!(rule.endpoints[0].port, 443);
         assert_eq!(rule.binaries.len(), 1);
         assert_eq!(rule.binaries[0].path, "/usr/bin/curl");
+        assert!(rule.endpoints[0].advisor_proposed);
 
         // No L7 fields when no samples provided.
         assert!(rule.endpoints[0].protocol.is_empty());
         assert!(rule.endpoints[0].rules.is_empty());
 
-        // Public host should NOT have allowed_ips.
-        assert!(
-            rule.endpoints[0].allowed_ips.is_empty(),
-            "Public host should not get allowed_ips"
-        );
+        // Proposals never include allowed_ips (two-step approval flow).
+        assert!(rule.endpoints[0].allowed_ips.is_empty());
     }
 
-    #[tokio::test]
-    async fn test_generate_proposals_with_l7_samples() {
+    #[test]
+    fn test_generate_proposals_with_l7_samples() {
         use openshell_core::proto::L7RequestSample;
 
         let summaries = vec![DenialSummary {
@@ -572,8 +555,8 @@ mod tests {
             binary: "/usr/bin/python3".to_string(),
             ancestors: vec![],
             deny_reason: "l7 deny".to_string(),
-            first_seen_ms: 1000,
-            last_seen_ms: 2000,
+            first_seen_time: openshell_core::time::timestamp_from_millis(1000).ok(),
+            last_seen_time: openshell_core::time::timestamp_from_millis(2000).ok(),
             count: 3,
             suppressed_count: 0,
             total_count: 3,
@@ -598,7 +581,7 @@ mod tests {
             l7_inspection_active: true,
         }];
 
-        let proposals = generate_proposals(&summaries).await;
+        let proposals = generate_proposals(&summaries);
         assert_eq!(proposals.len(), 1);
 
         let rule = proposals[0].proposed_rule.as_ref().unwrap();
@@ -606,8 +589,9 @@ mod tests {
 
         // L7 fields should be set.
         assert_eq!(ep.protocol, "rest");
-        assert_eq!(ep.tls, "terminate");
-        assert_eq!(ep.enforcement, "enforce");
+        // tls field is no longer set (auto-detection handles it).
+        assert_eq!(ep.tls, 0);
+        assert_eq!(ep.enforcement, NetworkEnforcementMode::Enforce as i32);
 
         // Should have L7 rules.
         assert!(!ep.rules.is_empty());
@@ -626,53 +610,143 @@ mod tests {
         assert!(proposals[0].rationale.contains("L7"));
     }
 
-    // -- is_internal_ip tests -------------------------------------------------
+    // -- is_always_blocked_destination tests ------------------------------------
 
     #[test]
-    fn test_is_internal_ip_private_v4() {
-        use std::net::Ipv4Addr;
-        // RFC 1918 ranges
-        assert!(is_internal_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
-        assert!(is_internal_ip(IpAddr::V4(Ipv4Addr::new(10, 110, 50, 3))));
-        assert!(is_internal_ip(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1))));
-        assert!(is_internal_ip(IpAddr::V4(Ipv4Addr::new(172, 31, 255, 255))));
-        assert!(is_internal_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+    fn test_always_blocked_destination_loopback_ip() {
+        assert!(is_always_blocked_destination("127.0.0.1"));
     }
 
     #[test]
-    fn test_is_internal_ip_loopback_and_link_local() {
-        use std::net::Ipv4Addr;
-        assert!(is_internal_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-        assert!(is_internal_ip(IpAddr::V4(Ipv4Addr::new(
-            169, 254, 169, 254
-        ))));
+    fn test_always_blocked_destination_link_local_ip() {
+        assert!(is_always_blocked_destination("169.254.169.254"));
     }
 
     #[test]
-    fn test_is_internal_ip_public_v4() {
-        use std::net::Ipv4Addr;
-        assert!(!is_internal_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
-        assert!(!is_internal_ip(IpAddr::V4(Ipv4Addr::new(208, 95, 112, 1))));
-        assert!(!is_internal_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+    fn test_always_blocked_destination_unspecified_ip() {
+        assert!(is_always_blocked_destination("0.0.0.0"));
     }
 
     #[test]
-    fn test_is_internal_ip_v6() {
-        use std::net::Ipv6Addr;
-        // Loopback
-        assert!(is_internal_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
-        // Link-local fe80::1
-        assert!(is_internal_ip(IpAddr::V6(Ipv6Addr::new(
-            0xfe80, 0, 0, 0, 0, 0, 0, 1
-        ))));
-        // ULA fd00::1
-        assert!(is_internal_ip(IpAddr::V6(Ipv6Addr::new(
-            0xfd00, 0, 0, 0, 0, 0, 0, 1
-        ))));
-        // Public 2001:db8::1
-        assert!(!is_internal_ip(IpAddr::V6(Ipv6Addr::new(
-            0x2001, 0xdb8, 0, 0, 0, 0, 0, 1
-        ))));
+    fn test_always_blocked_destination_localhost_hostname() {
+        assert!(is_always_blocked_destination("localhost"));
+        assert!(is_always_blocked_destination("LOCALHOST"));
+    }
+
+    #[test]
+    fn test_always_blocked_destination_known_metadata_hostname() {
+        assert!(is_always_blocked_destination("metadata.google.internal"));
+        assert!(is_always_blocked_destination("METADATA.GOOGLE.INTERNAL."));
+    }
+
+    #[test]
+    fn test_always_blocked_destination_allows_rfc1918() {
+        assert!(!is_always_blocked_destination("10.0.5.20"));
+        assert!(!is_always_blocked_destination("192.168.1.1"));
+    }
+
+    #[test]
+    fn test_always_blocked_destination_allows_public_hostname() {
+        assert!(!is_always_blocked_destination("api.github.com"));
+    }
+
+    // -- generate_proposals: always-blocked filtering tests --------------------
+
+    #[test]
+    fn test_generate_proposals_skips_loopback_destination() {
+        let summaries = vec![DenialSummary {
+            host: "127.0.0.1".to_string(),
+            port: 80,
+            binary: "/usr/bin/curl".to_string(),
+            count: 5,
+            first_seen_time: openshell_core::time::timestamp_from_millis(1000).ok(),
+            last_seen_time: openshell_core::time::timestamp_from_millis(2000).ok(),
+            denial_stage: "ssrf".to_string(),
+            ..Default::default()
+        }];
+
+        let proposals = generate_proposals(&summaries);
+        assert!(
+            proposals.is_empty(),
+            "should skip proposals for loopback: {proposals:?}"
+        );
+    }
+
+    #[test]
+    fn test_generate_proposals_skips_link_local_destination() {
+        let summaries = vec![DenialSummary {
+            host: "169.254.169.254".to_string(),
+            port: 80,
+            binary: "/usr/bin/curl".to_string(),
+            count: 5,
+            first_seen_time: openshell_core::time::timestamp_from_millis(1000).ok(),
+            last_seen_time: openshell_core::time::timestamp_from_millis(2000).ok(),
+            denial_stage: "ssrf".to_string(),
+            ..Default::default()
+        }];
+
+        let proposals = generate_proposals(&summaries);
+        assert!(
+            proposals.is_empty(),
+            "should skip proposals for link-local: {proposals:?}"
+        );
+    }
+
+    #[test]
+    fn test_generate_proposals_skips_known_metadata_hostname() {
+        let summaries = vec![DenialSummary {
+            host: "metadata.google.internal".to_string(),
+            port: 80,
+            binary: "/usr/bin/curl".to_string(),
+            count: 5,
+            first_seen_time: openshell_core::time::timestamp_from_millis(1000).ok(),
+            last_seen_time: openshell_core::time::timestamp_from_millis(2000).ok(),
+            denial_stage: "ssrf".to_string(),
+            ..Default::default()
+        }];
+
+        let proposals = generate_proposals(&summaries);
+        assert!(
+            proposals.is_empty(),
+            "should skip proposals for metadata hostname: {proposals:?}"
+        );
+    }
+
+    #[test]
+    fn test_generate_proposals_skips_localhost_hostname() {
+        let summaries = vec![DenialSummary {
+            host: "localhost".to_string(),
+            port: 8080,
+            binary: "/usr/bin/curl".to_string(),
+            count: 3,
+            first_seen_time: openshell_core::time::timestamp_from_millis(1000).ok(),
+            last_seen_time: openshell_core::time::timestamp_from_millis(2000).ok(),
+            denial_stage: "ssrf".to_string(),
+            ..Default::default()
+        }];
+
+        let proposals = generate_proposals(&summaries);
+        assert!(
+            proposals.is_empty(),
+            "should skip proposals for localhost: {proposals:?}"
+        );
+    }
+
+    #[test]
+    fn test_generate_proposals_keeps_public_destination() {
+        let summaries = vec![DenialSummary {
+            host: "api.github.com".to_string(),
+            port: 443,
+            binary: "/usr/bin/curl".to_string(),
+            count: 5,
+            first_seen_time: openshell_core::time::timestamp_from_millis(1000).ok(),
+            last_seen_time: openshell_core::time::timestamp_from_millis(2000).ok(),
+            denial_stage: "connect".to_string(),
+            ..Default::default()
+        }];
+
+        let proposals = generate_proposals(&summaries);
+        assert_eq!(proposals.len(), 1, "should keep proposals for public host");
     }
 
     #[test]

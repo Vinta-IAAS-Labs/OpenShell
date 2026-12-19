@@ -10,9 +10,22 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# Test-only access to the example profiles in `providers/`. Enable it from
+# `[dev-dependencies]` only; it reads the source checkout at run time.
+example-profiles = []
+
 [dependencies]
-openshell-core = { path = "../openshell-core" }
+prost-types = { workspace = true }
+glob = { workspace = true }
+openshell-core = { path = "../openshell-core", default-features = false }
+openshell-policy = { path = "../openshell-policy" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yml = { workspace = true }
 thiserror = { workspace = true }
+url = { workspace = true }
 
 [lints]
 workspace = true

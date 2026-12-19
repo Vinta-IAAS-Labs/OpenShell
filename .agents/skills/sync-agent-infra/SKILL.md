@@ -1,155 +1,51 @@
 ---
 name: sync-agent-infra
-description: Detect and fix drift across agent-first infrastructure files. Ensures skill inventories, workflow chains, architecture tables, issue/PR templates, and cross-references stay consistent when skills, crates, or workflows change. Run after adding, removing, or renaming skills or components. Trigger keywords - sync agent infra, sync skills, update agent docs, check agent consistency, agent infra drift, sync contributing, sync agents.
+description: Reconcile contributor skills, AGENTS.md, CONTRIBUTING.md, issue and PR templates, and workflow references after repository workflow changes.
+metadata:
+  internal: true
 ---
 
 # Sync Agent Infrastructure
 
-Detect and fix drift across the agent-first infrastructure files. These files reference each other and must stay consistent:
+Keep contributor guidance consistent without copying procedural workflows into `AGENTS.md`. That file holds repository coding conventions and pointers; the relevant skills hold issue, PR, and maintenance procedures. `CONTRIBUTING.md` explains the human workflow.
 
-| File | What it tracks |
-|------|---------------|
-| `AGENTS.md` | Project identity, workflow chains, architecture overview, issue/PR conventions |
-| `CONTRIBUTING.md` | Skills table, workflow chains, "When to Open an Issue" guidance, skill references |
-| `README.md` | "Built With Agents" section, "Explore with your agent" skill references |
-| `.github/ISSUE_TEMPLATE/bug_report.yml` | Skill name references in diagnostic guidance |
-| `.github/ISSUE_TEMPLATE/feature_request.yml` | Skill name references in investigation guidance |
-| `.github/ISSUE_TEMPLATE/config.yml` | Contact link text referencing skills |
-| `.github/workflows/issue-triage.yml` | Comment text referencing skills |
-| `.agents/skills/triage-issue/SKILL.md` | Skill name references in gate check and diagnosis steps |
-| `.agents/skills/openshell-cli/SKILL.md` | Companion skills table |
-| `.agents/skills/build-from-issue/SKILL.md` | `state:triage-needed` label awareness |
+## When to run
 
-## When to Run
+Run after adding, removing, or renaming a skill or crate; changing issue or PR conventions; changing development workflows; or modifying templates or agent cross references. Run before opening a PR that touches these areas.
 
-- After adding, removing, or renaming a skill in `.agents/skills/`
-- After adding, removing, or renaming a crate in `crates/`
-- After changing workflow chain relationships between skills
-- After modifying issue or PR templates
-- Before opening a PR that touches any of the above
+## Maintenance map
 
-## Prerequisites
+| Change | Skills to inspect |
+|---|---|
+| Issues, triage, labels, or feature proposals | `create-github-issue`, `triage-issue`, `label-issue`, `review-triage-queue`, `apply-triage-action`, `create-spike`, `build-from-issue` |
+| PR template or review conventions | `create-github-pr`, `review-github-pr`, `build-from-issue` |
+| Security reports, advisories, assessment, or remediation | `create-security-advisory`, `review-security-issue`, `fix-security-issue` |
+| Published docs workflow | `update-docs-from-commits` |
+| CLI commands, flags, defaults, or workflows | `openshell-cli` |
+| Sandbox policy schema or enforcement | `generate-sandbox-policy`, `openshell-cli` |
+| Gateway deployment, Helm, drivers, or health checks | `debug-openshell-cluster`, `helm-dev-environment` |
+| Inference providers or native model endpoints | `debug-inference`, `openshell-cli` |
+| TUI behavior | `tui-development` |
+| Release cadence, tagging, or qualification workflows | `release-captain` |
+| Release workflows or publishers | `release-openshell`, `release-captain`; keep the Release workflows table and the manual-trigger rule in `CI.md` current |
+| CI diagnostics | `watch-github-actions` |
+| Native Windows builds, runtime, or release branch guidance | `build-openshell-mxc-windows`; keep Windows implementation links on `windows` even in docs merged to `main` |
+| Gator supervision | `launch-openshell-gator` |
+| SBOM workflow | `sbom` |
+| Rust toolchain pins (`rust-toolchain.toml`, `mise.lock`, `flake.lock`) | Keep "Updating the Rust toolchain" in `CONTRIBUTING.md` current |
+| RFC workflow | `create-rfc` |
 
-You must be in the OpenShell repository root.
+Search `skills/`, `.agents/skills/`, and `.agents/agents/` for affected commands, fields, and components; follow discovery aliases to their canonical skill directories.
 
-## Step 1: Inventory Current State
+## Consistency check
 
-Gather the source of truth for each category.
+1. Compare `skills/*/SKILL.md`, `.agents/skills/*/SKILL.md`, and `.agents/agents/*/skills/*/SKILL.md` with the inventories in `CONTRIBUTING.md`. Public skills must work outside a checkout and use installed CLI help and published documentation. Contributor skills must set `metadata.internal: true`. Discovery aliases and their canonical directories represent one skill; confirm other names are unique and local links resolve.
+2. Compare `crates/` with the architecture table in `AGENTS.md`. Check the public and contributor skill rows.
+3. Check issue guidance against [Label Discovery](../../../CONTRIBUTING.md#label-discovery), [accepted work](../../../CONTRIBUTING.md#accepted-work), and [`label-issue`](../../agents/labeler/skills/label-issue/SKILL.md). Preserve caller confirmation rules and phase authorization. Skills use `state:*` definitions without duplicating the label inventory or depending on `agent:*` labels.
+4. Check issue templates, `create-github-issue`, `create-spike`, and `triage-issue` for the first-hand OpenShell User Story, OpenShell-only bug reproduction, notional UX examples, and consideration of applicable extension points.
+5. Check the PR template, `create-github-pr`, `build-from-issue`, `fix-security-issue`, and `CONTRIBUTING.md`: every PR must close an existing issue covering its scope, except automated dependency updates and build or flaky-test fixes from authors with write access, as described in `CONTRIBUTING.md`. Multi-PR work needs an issue per PR; a separate issue may track the overall effort.
+6. Check contributor branch instructions and examples against Branch Names in `CONTRIBUTING.md`; AGENTS.md and skills should refer to that convention. Check `README.md`, `.github/ISSUE_TEMPLATE/`, `.github/workflows/`, `.agents/agents/`, and related skill cross references for stale workflow statements. Keep user-facing documentation changes minimal and avoid duplicated internal explanations.
+7. Check that PR, build, TUI, and docs contribution guidance follow the scoped verification guidance in `CONTRIBUTING.md`; they must not require full Rust, SDK, or repository CI for changes that cannot affect those areas.
+8. Use `npx -y skills add . --list` from a disposable clean copy when skill discovery changes. It should expose public skills only; clean generated files afterward.
 
-### Skills
-
-List all skill directories:
-
-```bash
-ls -1 .agents/skills/
-```
-
-This is the canonical skill list. Every other file must agree with it.
-
-### Crates
-
-List all crate directories:
-
-```bash
-ls -1 crates/
-```
-
-### Workflow Chains
-
-The canonical workflow chains are defined in `AGENTS.md` under "## Workflow Chains". Read that section — it is the source of truth for skill pipelines.
-
-### Labels
-
-The canonical label set is used by skills and templates. The key labels are: `state:agent-ready`, `state:review-ready`, `state:in-progress`, `state:pr-opened`, `state:triage-needed`, `topic:security`, `good first issue`, `spike`, and the relevant `area:*`, `topic:*`, `integration:*`, and `test:*` labels.
-
-## Step 2: Check Each File for Drift
-
-For each file in the table above, check for the following inconsistencies:
-
-### `CONTRIBUTING.md`
-
-1. **Skills table** — Every skill in `.agents/skills/` must appear in the "Agent Skills for Contributors" table. No skill in the table should reference a directory that doesn't exist.
-2. **Workflow chains** — Must match `AGENTS.md` workflow chains exactly.
-3. **Skill references in prose** — Any skill mentioned by name in "Before You Open an Issue", "When to Open an Issue", or "When NOT to Open an Issue" must exist in `.agents/skills/`.
-
-### `AGENTS.md`
-
-1. **Architecture overview** — Every crate in `crates/` must appear in the architecture table. The `python/`, `proto/`, `deploy/`, `.agents/` rows must also be present.
-2. **Workflow chains** — Verify each skill named in a chain exists in `.agents/skills/`.
-3. **Issue/PR conventions** — Verify referenced skills (`create-github-issue`, `create-github-pr`, `build-from-issue`) exist.
-
-### `README.md`
-
-1. **"Explore with your agent"** — Skill names referenced must exist in `.agents/skills/`.
-2. **"Built With Agents"** — Skill names referenced must exist. Workflow descriptions should be consistent with `AGENTS.md` chains.
-
-### Issue Templates
-
-1. **`bug_report.yml`** — Skill names in the Agent Diagnostic guidance and checklist must exist.
-2. **`feature_request.yml`** — Skill names in the Agent Investigation guidance must exist.
-3. **`config.yml`** — Skill category descriptions in contact links should be accurate.
-
-### Issue Triage Workflow
-
-1. **`issue-triage.yml`** — Skill names in the redirect comment must exist.
-
-### Skill Cross-References
-
-1. **`triage-issue`** — Skills referenced in gate check and diagnosis steps must exist.
-2. **`openshell-cli`** — Companion skills table entries must exist.
-3. **`build-from-issue`** — Label names must match the project's label taxonomy.
-4. **`create-spike`** — Reference to `build-from-issue` as next step must be accurate.
-5. **`review-security-issue`** / **`fix-security-issue`** — Cross-references between the two must be accurate.
-
-## Step 3: Report Drift
-
-If any inconsistencies are found, report them in a structured format:
-
-```markdown
-## Agent Infrastructure Drift Report
-
-### Skills Inventory
-- ADDED (exists in .agents/skills/ but missing from CONTRIBUTING.md): <list>
-- REMOVED (in CONTRIBUTING.md but missing from .agents/skills/): <list>
-- OK: <count> skills consistent
-
-### Architecture Table
-- ADDED (exists in crates/ but missing from AGENTS.md): <list>
-- REMOVED (in AGENTS.md but missing from crates/): <list>
-- OK: <count> components consistent
-
-### Workflow Chains
-- STALE: <chain name> references non-existent skill <skill>
-- OK: <count> chains consistent
-
-### Cross-References
-- <file>:<line> references non-existent skill <skill>
-- <file>:<line> references non-existent label <label>
-- OK: <count> references consistent
-```
-
-If no drift is found, report: "Agent infrastructure is consistent. No drift detected."
-
-## Step 4: Fix Drift
-
-If drift is found, fix it by updating the affected files:
-
-1. **Added skill** — Add it to the CONTRIBUTING.md skills table in the appropriate category. If it participates in a workflow chain, update the chains in both `AGENTS.md` and `CONTRIBUTING.md`.
-2. **Removed skill** — Remove it from all files. Check for references in templates and other skills.
-3. **Renamed skill** — Update every reference across all files.
-4. **Added crate** — Add a row to the AGENTS.md architecture table.
-5. **Removed crate** — Remove the row from the AGENTS.md architecture table.
-6. **Changed workflow chain** — Update chains in both `AGENTS.md` and `CONTRIBUTING.md`. Update the "Built With Agents" section in `README.md` if the change is user-visible.
-
-After fixing, re-run Step 2 to verify consistency.
-
-## Step 5: Summarize Changes
-
-Report what was fixed:
-
-```markdown
-## Changes Made
-- Updated CONTRIBUTING.md skills table: added `<skill>`
-- Updated AGENTS.md architecture table: removed `<crate>`
-- Fixed cross-reference in `.agents/skills/triage-issue/SKILL.md`: `<old>` → `<new>`
-```
+Fix contradictions, then repeat the affected checks. Report files changed and any remaining drift. Do not treat an old document's label list as a source of truth over current GitHub metadata.

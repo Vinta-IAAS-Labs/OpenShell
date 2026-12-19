@@ -1,6 +1,6 @@
 # Syncing Files To and From a Sandbox
 
-Move code, data, and artifacts between your local machine and a OpenShell
+Move code, data, and artifacts between your local machine and an OpenShell
 sandbox using `openshell sandbox upload` and `openshell sandbox download`.
 
 ## Push local files into a sandbox
@@ -39,20 +39,19 @@ openshell sandbox download my-sandbox /sandbox/results
 
 ## Sync on create
 
-Push all git-tracked files into a new sandbox automatically:
+Push all files in the current directory into a new sandbox automatically:
 
 ```bash
-openshell sandbox create --sync -- python main.py
+openshell sandbox create --upload . -- python main.py
 ```
 
-This collects tracked and untracked (non-ignored) files via
-`git ls-files` and streams them into `/sandbox` before the command runs.
+This uploads the current directory into `/sandbox` before the command runs.
 
 ## Workflow: iterate on code in a sandbox
 
 ```bash
-# Create a sandbox and sync your repo
-openshell sandbox create --name dev --sync
+# Create a sandbox and upload your repo
+openshell sandbox create --name dev --upload .
 
 # Make local changes, then push them
 openshell sandbox upload dev ./src /sandbox/src
@@ -67,9 +66,8 @@ openshell sandbox download dev /sandbox/coverage ./coverage
 
 ## How it works
 
-File sync uses **tar-over-SSH**. The CLI streams a tar archive through the
-existing SSH proxy tunnel -- no `rsync` or other external tools required on
-your machine. The sandbox base image provides GNU `tar` for extraction.
-
-- **Push**: `tar::Builder` (Rust) -> stdin | `ssh <proxy> sandbox "tar xf - -C <dest>"`
-- **Pull**: `ssh <proxy> sandbox "tar cf - -C <dir> <path>"` | stdout -> `tar::Archive` (Rust)
+File sync uses the native OpenShell streaming file-transfer protocol. The CLI
+creates and extracts tar streams in Rust, and the sandbox performs the matching
+operation under the workload identity. Transfers use bounded frames with
+backpressure, cancellation, and explicit completion; they do not require
+`ssh`, `scp`, `rsync`, or a `tar` executable in the workload image.

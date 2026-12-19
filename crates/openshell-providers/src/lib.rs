@@ -5,22 +5,48 @@
 
 mod context;
 mod discovery;
+#[cfg(any(test, feature = "example-profiles"))]
+pub mod example_profiles;
+mod profiles;
 mod providers;
 #[cfg(test)]
 mod test_helpers;
 
 use std::collections::HashMap;
-use std::path::Path;
 
 pub use openshell_core::proto::Provider;
 
 pub use context::{DiscoveryContext, RealDiscoveryContext};
-pub use discovery::discover_with_spec;
+pub use discovery::{discover_from_profile, discover_with_spec};
+pub use profiles::{
+    CredentialRefreshProfile, ProfileError, ProfileValidationDiagnostic, ProviderTypeProfile,
+    is_gateway_mintable_strategy, normalize_profile_id, parse_profile_json, parse_profile_yaml,
+    profile_to_json, profile_to_yaml, profiles_to_json, profiles_to_yaml, strategy_output_env_key,
+    strategy_output_spec, strategy_primary_env_key, validate_catalog_profiles,
+    validate_profile_set,
+};
+
+pub const VERTEX_AI_PROJECT_ID_KEY: &str = "VERTEX_AI_PROJECT_ID";
+pub const VERTEX_AI_REGION_KEY: &str = "VERTEX_AI_REGION";
+pub const VERTEX_AI_CONFIG_KEY_NAMES: &[&str] = &[
+    VERTEX_AI_PROJECT_ID_KEY,
+    VERTEX_AI_REGION_KEY,
+    "GOOGLE_VERTEX_AI_BASE_URL",
+    "VERTEX_AI_BASE_URL",
+    "VERTEX_AI_PUBLISHER",
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
     #[error("unsupported provider type: {0}")]
     UnsupportedProvider(String),
+    #[error(
+        "provider profile '{profile_id}' discovery references unknown credential '{credential_name}'"
+    )]
+    UnknownDiscoveryCredential {
+        profile_id: String,
+        credential_name: String,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -42,28 +68,16 @@ pub struct ProviderDiscoverySpec {
     pub credential_env_vars: &'static [&'static str],
 }
 
-pub trait ProviderPlugin: Send + Sync {
-    /// Canonical provider id (for example: "claude", "gitlab").
+trait ProviderPlugin: Send + Sync {
+    /// Canonical provider id.
     fn id(&self) -> &'static str;
 
-    /// Discover provider credentials and config from the local machine.
-    fn discover_existing(&self) -> Result<Option<DiscoveredProvider>, ProviderError>;
-
-    /// Return the known credential environment variable names for this provider type.
+    /// Inject provider-specific environment variables into the sandbox env.
     ///
-    /// Used by the TUI to label BYO key entry fields and to choose which
-    /// env var name to store a manually-entered credential under.
-    fn credential_env_vars(&self) -> &'static [&'static str] {
-        &[]
-    }
-
-    /// Apply provider data to sandbox runtime context.
-    ///
-    /// Default implementation is a no-op; provider-specific runtime projection
-    /// can be layered in incrementally.
-    fn apply_to_sandbox(&self, _provider: &Provider) -> Result<(), ProviderError> {
-        Ok(())
-    }
+    /// Called during sandbox creation to project provider config (project IDs,
+    /// regions, SDK flags) into env vars the sandbox process will inherit.
+    /// Default is a no-op; GCP and Vertex providers override this.
+    fn inject_env(&self, _provider: &Provider, _env: &mut HashMap<String, String>) {}
 }
 
 #[derive(Default)]
@@ -75,20 +89,15 @@ impl ProviderRegistry {
     #[must_use]
     pub fn new() -> Self {
         let mut registry = Self::default();
-        registry.register(providers::claude::ClaudeProvider);
-        registry.register(providers::codex::CodexProvider);
-        registry.register(providers::opencode::OpencodeProvider);
-        registry.register(providers::generic::GenericProvider);
-        registry.register(providers::openai::OpenaiProvider);
-        registry.register(providers::anthropic::AnthropicProvider);
-        registry.register(providers::nvidia::NvidiaProvider);
-        registry.register(providers::gitlab::GitlabProvider);
-        registry.register(providers::github::GithubProvider);
-        registry.register(providers::outlook::OutlookProvider);
+        // Keep only the legacy config projectors required to run existing
+        // Google Cloud and Vertex records. Public provider discovery is
+        // profile-driven; this registry is an internal compatibility adapter.
+        registry.register(providers::google_cloud::GoogleCloudProvider);
+        registry.register(providers::vertex::VertexProvider);
         registry
     }
 
-    pub fn register<P>(&mut self, plugin: P)
+    fn register<P>(&mut self, plugin: P)
     where
         P: ProviderPlugin + 'static,
     {
@@ -96,90 +105,23 @@ impl ProviderRegistry {
     }
 
     #[must_use]
-    pub fn get(&self, id: &str) -> Option<&dyn ProviderPlugin> {
+    fn get(&self, id: &str) -> Option<&dyn ProviderPlugin> {
         self.plugins.get(id).map(Box::as_ref)
     }
 
-    pub fn discover_existing(&self, id: &str) -> Result<Option<DiscoveredProvider>, ProviderError> {
-        let Some(plugin) = self.get(id) else {
-            return Err(ProviderError::UnsupportedProvider(id.to_string()));
-        };
-        plugin.discover_existing()
-    }
-
-    /// Return the known credential env var names for a provider type.
-    #[must_use]
-    pub fn credential_env_vars(&self, id: &str) -> &'static [&'static str] {
-        self.get(id)
-            .map_or(&[], ProviderPlugin::credential_env_vars)
-    }
-
-    #[must_use]
-    pub fn known_types(&self) -> Vec<&'static str> {
-        let mut types = self.plugins.keys().copied().collect::<Vec<_>>();
-        types.sort_unstable();
-        types
-    }
-}
-
-#[must_use]
-pub fn normalize_provider_type(input: &str) -> Option<&'static str> {
-    let normalized = input.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "claude" => Some("claude"),
-        "codex" => Some("codex"),
-        "opencode" => Some("opencode"),
-        "generic" => Some("generic"),
-        "openai" => Some("openai"),
-        "anthropic" => Some("anthropic"),
-        "nvidia" => Some("nvidia"),
-        "gitlab" | "glab" => Some("gitlab"),
-        "github" | "gh" => Some("github"),
-        "outlook" => Some("outlook"),
-        _ => None,
-    }
-}
-
-#[must_use]
-pub fn detect_provider_from_command(command: &[String]) -> Option<&'static str> {
-    let first = command.first()?;
-    let basename = Path::new(first)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(first);
-    normalize_provider_type(basename)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{detect_provider_from_command, normalize_provider_type};
-
-    #[test]
-    fn normalizes_known_provider_aliases() {
-        assert_eq!(normalize_provider_type("gitlab"), Some("gitlab"));
-        assert_eq!(normalize_provider_type("glab"), Some("gitlab"));
-        assert_eq!(normalize_provider_type("gh"), Some("github"));
-        assert_eq!(normalize_provider_type("CLAUDE"), Some("claude"));
-        assert_eq!(normalize_provider_type("generic"), Some("generic"));
-        assert_eq!(normalize_provider_type("openai"), Some("openai"));
-        assert_eq!(normalize_provider_type("anthropic"), Some("anthropic"));
-        assert_eq!(normalize_provider_type("nvidia"), Some("nvidia"));
-        assert_eq!(normalize_provider_type("unknown"), None);
-    }
-
-    #[test]
-    fn detects_provider_from_command_token() {
-        assert_eq!(
-            detect_provider_from_command(&["claude".to_string()]),
-            Some("claude")
-        );
-        assert_eq!(
-            detect_provider_from_command(&["/usr/bin/glab".to_string()]),
-            Some("gitlab")
-        );
-        assert_eq!(
-            detect_provider_from_command(&["/usr/bin/bash".to_string()]),
-            None
-        );
+    /// Inject provider-specific config for a resolved profile ID.
+    ///
+    /// Plugins are selected by the exact ID of the profile the gateway
+    /// resolved. There is no alias table: a profile activates the plugin whose
+    /// ID it matches, and nothing else does.
+    pub fn inject_env_for_profile_id(
+        &self,
+        provider: &Provider,
+        profile_id: &str,
+        env: &mut HashMap<String, String>,
+    ) {
+        if let Some(plugin) = self.get(profile_id) {
+            plugin.inject_env(provider, env);
+        }
     }
 }

@@ -5,90 +5,41 @@
 //! `--provider` names are auto-created when they match a known provider type,
 //! pass through when they already exist, and error for unrecognised names.
 
+mod helpers;
+
+use helpers::TempDir;
+use helpers::{Environment, build_ca, build_client_cert, build_server_cert};
 use openshell_cli::run;
 use openshell_cli::tls::TlsOptions;
-use openshell_core::proto::open_shell_server::{OpenShell, OpenShellServer};
 use openshell_core::proto::{
-    CreateProviderRequest, CreateSandboxRequest, CreateSshSessionRequest, CreateSshSessionResponse,
-    DeleteProviderRequest, DeleteProviderResponse, DeleteSandboxRequest, DeleteSandboxResponse,
-    ExecSandboxEvent, ExecSandboxRequest, GetProviderRequest, GetSandboxPolicyRequest,
-    GetSandboxPolicyResponse, GetSandboxProviderEnvironmentRequest,
+    AttachSandboxProviderRequest, AttachSandboxProviderResponse, CreateProviderRequest,
+    CreateSandboxRequest, CreateSshSessionRequest, CreateSshSessionResponse, DeleteProviderRequest,
+    DeleteProviderResponse, DeleteSandboxRequest, DeleteSandboxResponse,
+    DetachSandboxProviderRequest, DetachSandboxProviderResponse, ExecSandboxEvent,
+    ExecSandboxRequest, GetGatewayConfigRequest, GetGatewayConfigResponse, GetProviderRequest,
+    GetSandboxConfigRequest, GetSandboxConfigResponse, GetSandboxProviderEnvironmentRequest,
     GetSandboxProviderEnvironmentResponse, GetSandboxRequest, HealthRequest, HealthResponse,
-    ListProvidersRequest, ListProvidersResponse, ListSandboxesRequest, ListSandboxesResponse,
-    Provider, ProviderResponse, RevokeSshSessionRequest, RevokeSshSessionResponse, SandboxResponse,
+    ListProvidersRequest, ListProvidersResponse, ListSandboxProvidersRequest,
+    ListSandboxProvidersResponse, ListSandboxesRequest, ListSandboxesResponse, Provider,
+    ProviderResponse, RevokeSshSessionRequest, RevokeSshSessionResponse, SandboxResponse,
     SandboxStreamEvent, ServiceStatus, UpdateProviderRequest, WatchSandboxRequest,
 };
-use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-};
+use openshell_core::{ObjectId, ObjectName};
+use openshell_server::test_support::grpc::open_shell_server::{OpenShell, OpenShellServer};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, mpsc};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Certificate as TlsCertificate, Identity, Server, ServerTlsConfig};
 use tonic::{Response, Status};
 
-// ── EnvVarGuard ──────────────────────────────────────────────────────
-
-// Serialise tests that mutate environment variables so concurrent
-// threads don't clobber each other.
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-struct SavedVar {
-    key: &'static str,
-    original: Option<String>,
-}
-
-/// Holds the global env lock and restores all modified variables on drop.
-struct EnvVarGuard {
-    vars: Vec<SavedVar>,
-    _lock: std::sync::MutexGuard<'static, ()>,
-}
-
-#[allow(unsafe_code)]
-impl EnvVarGuard {
-    /// Acquire the lock and set one or more environment variables.
-    fn set(pairs: &[(&'static str, &str)]) -> Self {
-        let lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut vars = Vec::with_capacity(pairs.len());
-        for &(key, value) in pairs {
-            let original = std::env::var(key).ok();
-            unsafe {
-                std::env::set_var(key, value);
-            }
-            vars.push(SavedVar { key, original });
-        }
-        Self { vars, _lock: lock }
-    }
-}
-
-#[allow(unsafe_code)]
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        for var in &self.vars {
-            if let Some(value) = &var.original {
-                unsafe {
-                    std::env::set_var(var.key, value);
-                }
-            } else {
-                unsafe {
-                    std::env::remove_var(var.key);
-                }
-            }
-        }
-        // _lock drops here, releasing the mutex
-    }
-}
-
 // ── mock OpenShell server ─────────────────────────────────────────────
 
 #[derive(Clone, Default)]
 struct ProviderState {
     providers: Arc<Mutex<HashMap<String, Provider>>>,
+    list_requests: Arc<Mutex<Vec<ListProvidersRequest>>>,
 }
 
 #[derive(Clone, Default)]
@@ -103,11 +54,22 @@ impl TestOpenShell {
         providers.insert(
             name.to_string(),
             Provider {
-                id: format!("id-{name}"),
-                name: name.to_string(),
+                metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                    id: format!("id-{name}"),
+                    name: name.to_string(),
+                    created_time: None,
+                    labels: HashMap::new(),
+                    resource_version: 0,
+                    annotations: HashMap::new(),
+                    workspace: String::new(),
+                    deletion_time: None,
+                }),
                 r#type: provider_type.to_string(),
                 credentials: HashMap::new(),
                 config: HashMap::new(),
+                credential_expiration_times: HashMap::new(),
+                profile_workspace: "default".to_string(),
+                credential_handles: HashMap::new(),
             },
         );
     }
@@ -115,6 +77,15 @@ impl TestOpenShell {
 
 #[tonic::async_trait]
 impl OpenShell for TestOpenShell {
+    async fn report_endpoint_status(
+        &self,
+        _request: tonic::Request<openshell_core::proto::ReportEndpointStatusRequest>,
+    ) -> Result<Response<openshell_core::proto::ReportEndpointStatusResponse>, Status> {
+        Ok(Response::new(
+            openshell_core::proto::ReportEndpointStatusResponse {},
+        ))
+    }
+
     async fn health(
         &self,
         _request: tonic::Request<HealthRequest>,
@@ -146,18 +117,49 @@ impl OpenShell for TestOpenShell {
         Ok(Response::new(ListSandboxesResponse::default()))
     }
 
+    async fn list_sandbox_providers(
+        &self,
+        _request: tonic::Request<ListSandboxProvidersRequest>,
+    ) -> Result<Response<ListSandboxProvidersResponse>, Status> {
+        Ok(Response::new(ListSandboxProvidersResponse::default()))
+    }
+
+    async fn attach_sandbox_provider(
+        &self,
+        _request: tonic::Request<AttachSandboxProviderRequest>,
+    ) -> Result<Response<AttachSandboxProviderResponse>, Status> {
+        Ok(Response::new(AttachSandboxProviderResponse::default()))
+    }
+
+    async fn detach_sandbox_provider(
+        &self,
+        _request: tonic::Request<DetachSandboxProviderRequest>,
+    ) -> Result<Response<DetachSandboxProviderResponse>, Status> {
+        Ok(Response::new(DetachSandboxProviderResponse::default()))
+    }
+
     async fn delete_sandbox(
         &self,
         _request: tonic::Request<DeleteSandboxRequest>,
     ) -> Result<Response<DeleteSandboxResponse>, Status> {
-        Ok(Response::new(DeleteSandboxResponse { deleted: true }))
+        Ok(Response::new(DeleteSandboxResponse {
+            sandbox_id: String::new(),
+            outcome: openshell_core::proto::DeletionOutcome::Completed.into(),
+        }))
     }
 
-    async fn get_sandbox_policy(
+    async fn get_sandbox_config(
         &self,
-        _request: tonic::Request<GetSandboxPolicyRequest>,
-    ) -> Result<Response<GetSandboxPolicyResponse>, Status> {
-        Ok(Response::new(GetSandboxPolicyResponse::default()))
+        _request: tonic::Request<GetSandboxConfigRequest>,
+    ) -> Result<Response<GetSandboxConfigResponse>, Status> {
+        Ok(Response::new(GetSandboxConfigResponse::default()))
+    }
+
+    async fn get_gateway_config(
+        &self,
+        _request: tonic::Request<GetGatewayConfigRequest>,
+    ) -> Result<Response<GetGatewayConfigResponse>, Status> {
+        Ok(Response::new(GetGatewayConfigResponse::default()))
     }
 
     async fn get_sandbox_provider_environment(
@@ -176,6 +178,15 @@ impl OpenShell for TestOpenShell {
         Ok(Response::new(CreateSshSessionResponse::default()))
     }
 
+    async fn expose_service(
+        &self,
+        _request: tonic::Request<openshell_core::proto::ExposeServiceRequest>,
+    ) -> Result<Response<openshell_core::proto::ServiceEndpointResponse>, Status> {
+        Ok(Response::new(
+            openshell_core::proto::ServiceEndpointResponse::default(),
+        ))
+    }
+
     async fn revoke_ssh_session(
         &self,
         _request: tonic::Request<RevokeSshSessionRequest>,
@@ -192,15 +203,19 @@ impl OpenShell for TestOpenShell {
             .provider
             .ok_or_else(|| Status::invalid_argument("provider is required"))?;
         let mut providers = self.state.providers.lock().await;
-        if providers.contains_key(&provider.name) {
+        let provider_name = provider.object_name().to_string();
+        if providers.contains_key(&provider_name) {
             return Err(Status::already_exists("provider already exists"));
         }
-        if provider.id.is_empty() {
-            provider.id = format!("id-{}", provider.name);
+        if provider.object_id().is_empty()
+            && let Some(metadata) = &mut provider.metadata
+        {
+            metadata.id = format!("id-{provider_name}");
         }
-        providers.insert(provider.name.clone(), provider.clone());
+        providers.insert(provider_name, provider.clone());
         Ok(Response::new(ProviderResponse {
             provider: Some(provider),
+            ..Default::default()
         }))
     }
 
@@ -216,13 +231,19 @@ impl OpenShell for TestOpenShell {
             .ok_or_else(|| Status::not_found("provider not found"))?;
         Ok(Response::new(ProviderResponse {
             provider: Some(provider),
+            ..Default::default()
         }))
     }
 
     async fn list_providers(
         &self,
-        _request: tonic::Request<ListProvidersRequest>,
+        request: tonic::Request<ListProvidersRequest>,
     ) -> Result<Response<ListProvidersResponse>, Status> {
+        self.state
+            .list_requests
+            .lock()
+            .await
+            .push(request.into_inner());
         let providers = self
             .state
             .providers
@@ -231,7 +252,43 @@ impl OpenShell for TestOpenShell {
             .values()
             .cloned()
             .collect::<Vec<_>>();
-        Ok(Response::new(ListProvidersResponse { providers }))
+        Ok(Response::new(ListProvidersResponse {
+            providers,
+            next_page_token: String::new(),
+        }))
+    }
+
+    async fn list_provider_profiles(
+        &self,
+        _request: tonic::Request<openshell_core::proto::ListProviderProfilesRequest>,
+    ) -> Result<Response<openshell_core::proto::ListProviderProfilesResponse>, Status> {
+        let profiles = helpers::example_profiles()
+            .iter()
+            .map(openshell_providers::ProviderTypeProfile::to_proto)
+            .collect();
+        Ok(Response::new(
+            openshell_core::proto::ListProviderProfilesResponse {
+                profiles,
+                next_page_token: String::new(),
+            },
+        ))
+    }
+
+    async fn get_provider_profile(
+        &self,
+        request: tonic::Request<openshell_core::proto::GetProviderProfileRequest>,
+    ) -> Result<Response<openshell_core::proto::ProviderProfileResponse>, Status> {
+        let id = request.into_inner().id;
+        let profile = helpers::example_profiles()
+            .iter()
+            .find(|profile| profile.id == id)
+            .ok_or_else(|| Status::not_found("provider profile not found"))?
+            .to_proto();
+        Ok(Response::new(
+            openshell_core::proto::ProviderProfileResponse {
+                profile: Some(profile),
+            },
+        ))
     }
 
     async fn update_provider(
@@ -245,13 +302,13 @@ impl OpenShell for TestOpenShell {
 
         let mut providers = self.state.providers.lock().await;
         let existing = providers
-            .get(&provider.name)
+            .get(provider.object_name())
             .cloned()
             .ok_or_else(|| Status::not_found("provider not found"))?;
         // Merge semantics: empty map = no change, empty value = delete key.
-        let merge = |mut base: std::collections::HashMap<String, String>,
-                     incoming: std::collections::HashMap<String, String>|
-         -> std::collections::HashMap<String, String> {
+        let merge = |mut base: HashMap<String, String>,
+                     incoming: HashMap<String, String>|
+         -> HashMap<String, String> {
             if incoming.is_empty() {
                 return base;
             }
@@ -264,16 +321,47 @@ impl OpenShell for TestOpenShell {
             }
             base
         };
+        let merge_expiry =
+            |mut base: HashMap<String, prost_types::Timestamp>,
+             incoming: HashMap<String, prost_types::Timestamp>| {
+                if incoming.is_empty() {
+                    return base;
+                }
+                base.extend(incoming);
+                base
+            };
+        let existing_metadata = existing.metadata.clone().unwrap_or_default();
+        let provider_metadata = provider.metadata.clone().unwrap_or_default();
         let updated = Provider {
-            id: existing.id,
-            name: provider.name,
+            metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                id: existing_metadata.id,
+                name: provider_metadata.name,
+                created_time: existing_metadata.created_time,
+                labels: existing_metadata.labels,
+                resource_version: 0,
+                annotations: HashMap::new(),
+                workspace: String::new(),
+                deletion_time: None,
+            }),
             r#type: existing.r#type,
             credentials: merge(existing.credentials, provider.credentials),
             config: merge(existing.config, provider.config),
+            credential_expiration_times: merge_expiry(
+                existing.credential_expiration_times,
+                provider.credential_expiration_times,
+            ),
+            profile_workspace: existing.profile_workspace,
+            credential_handles: if provider.credential_handles.is_empty() {
+                existing.credential_handles
+            } else {
+                provider.credential_handles
+            },
         };
-        providers.insert(updated.name.clone(), updated.clone());
+        let updated_name = updated.object_name().to_string();
+        providers.insert(updated_name, updated.clone());
         Ok(Response::new(ProviderResponse {
             provider: Some(updated),
+            ..Default::default()
         }))
     }
 
@@ -283,168 +371,34 @@ impl OpenShell for TestOpenShell {
     ) -> Result<Response<DeleteProviderResponse>, Status> {
         let name = request.into_inner().name;
         let deleted = self.state.providers.lock().await.remove(&name).is_some();
-        Ok(Response::new(DeleteProviderResponse { deleted }))
+        Ok(Response::new(DeleteProviderResponse {
+            outcome: if deleted {
+                openshell_core::proto::DeletionOutcome::Completed.into()
+            } else {
+                openshell_core::proto::DeletionOutcome::AlreadyAbsent.into()
+            },
+        }))
     }
-
-    type WatchSandboxStream =
-        tokio_stream::wrappers::ReceiverStream<Result<SandboxStreamEvent, Status>>;
-    type ExecSandboxStream =
-        tokio_stream::wrappers::ReceiverStream<Result<ExecSandboxEvent, Status>>;
 
     async fn watch_sandbox(
         &self,
         _request: tonic::Request<WatchSandboxRequest>,
-    ) -> Result<Response<Self::WatchSandboxStream>, Status> {
+    ) -> Result<Response<tonic::codegen::BoxStream<SandboxStreamEvent>>, Status> {
         let (_tx, rx) = mpsc::channel(1);
-        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-            rx,
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
         )))
     }
 
     async fn exec_sandbox(
         &self,
         _request: tonic::Request<ExecSandboxRequest>,
-    ) -> Result<Response<Self::ExecSandboxStream>, Status> {
+    ) -> Result<Response<tonic::codegen::BoxStream<ExecSandboxEvent>>, Status> {
         let (_tx, rx) = mpsc::channel(1);
-        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-            rx,
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
         )))
     }
-
-    async fn update_sandbox_policy(
-        &self,
-        _request: tonic::Request<openshell_core::proto::UpdateSandboxPolicyRequest>,
-    ) -> Result<Response<openshell_core::proto::UpdateSandboxPolicyResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn get_sandbox_policy_status(
-        &self,
-        _request: tonic::Request<openshell_core::proto::GetSandboxPolicyStatusRequest>,
-    ) -> Result<Response<openshell_core::proto::GetSandboxPolicyStatusResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn list_sandbox_policies(
-        &self,
-        _request: tonic::Request<openshell_core::proto::ListSandboxPoliciesRequest>,
-    ) -> Result<Response<openshell_core::proto::ListSandboxPoliciesResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn report_policy_status(
-        &self,
-        _request: tonic::Request<openshell_core::proto::ReportPolicyStatusRequest>,
-    ) -> Result<Response<openshell_core::proto::ReportPolicyStatusResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn get_sandbox_logs(
-        &self,
-        _request: tonic::Request<openshell_core::proto::GetSandboxLogsRequest>,
-    ) -> Result<Response<openshell_core::proto::GetSandboxLogsResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn push_sandbox_logs(
-        &self,
-        _request: tonic::Request<tonic::Streaming<openshell_core::proto::PushSandboxLogsRequest>>,
-    ) -> Result<Response<openshell_core::proto::PushSandboxLogsResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn submit_policy_analysis(
-        &self,
-        _request: tonic::Request<openshell_core::proto::SubmitPolicyAnalysisRequest>,
-    ) -> Result<Response<openshell_core::proto::SubmitPolicyAnalysisResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn get_draft_policy(
-        &self,
-        _request: tonic::Request<openshell_core::proto::GetDraftPolicyRequest>,
-    ) -> Result<Response<openshell_core::proto::GetDraftPolicyResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn approve_draft_chunk(
-        &self,
-        _request: tonic::Request<openshell_core::proto::ApproveDraftChunkRequest>,
-    ) -> Result<Response<openshell_core::proto::ApproveDraftChunkResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn reject_draft_chunk(
-        &self,
-        _request: tonic::Request<openshell_core::proto::RejectDraftChunkRequest>,
-    ) -> Result<Response<openshell_core::proto::RejectDraftChunkResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn approve_all_draft_chunks(
-        &self,
-        _request: tonic::Request<openshell_core::proto::ApproveAllDraftChunksRequest>,
-    ) -> Result<Response<openshell_core::proto::ApproveAllDraftChunksResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn edit_draft_chunk(
-        &self,
-        _request: tonic::Request<openshell_core::proto::EditDraftChunkRequest>,
-    ) -> Result<Response<openshell_core::proto::EditDraftChunkResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn undo_draft_chunk(
-        &self,
-        _request: tonic::Request<openshell_core::proto::UndoDraftChunkRequest>,
-    ) -> Result<Response<openshell_core::proto::UndoDraftChunkResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn clear_draft_chunks(
-        &self,
-        _request: tonic::Request<openshell_core::proto::ClearDraftChunksRequest>,
-    ) -> Result<Response<openshell_core::proto::ClearDraftChunksResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn get_draft_history(
-        &self,
-        _request: tonic::Request<openshell_core::proto::GetDraftHistoryRequest>,
-    ) -> Result<Response<openshell_core::proto::GetDraftHistoryResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-}
-
-// ── TLS helpers ──────────────────────────────────────────────────────
-
-fn install_rustls_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
-
-fn build_ca() -> (Certificate, KeyPair) {
-    let key_pair = KeyPair::generate().unwrap();
-    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let cert = params.self_signed(&key_pair).unwrap();
-    (cert, key_pair)
-}
-
-fn build_server_cert(ca: &Certificate, ca_key: &KeyPair) -> (String, String) {
-    let key_pair = KeyPair::generate().unwrap();
-    let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let cert = params.signed_by(&key_pair, ca, ca_key).unwrap();
-    (cert.pem(), key_pair.serialize_pem())
-}
-
-fn build_client_cert(ca: &Certificate, ca_key: &KeyPair) -> (String, String) {
-    let key_pair = KeyPair::generate().unwrap();
-    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-    let cert = params.signed_by(&key_pair, ca, ca_key).unwrap();
-    (cert.pem(), key_pair.serialize_pem())
 }
 
 // ── test server fixture ──────────────────────────────────────────────
@@ -457,8 +411,6 @@ struct TestServer {
 }
 
 async fn run_server() -> TestServer {
-    install_rustls_provider();
-
     let (ca, ca_key) = build_ca();
     let (server_cert, server_key) = build_server_cert(&ca, &ca_key);
     let (client_cert, client_key) = build_client_cert(&ca, &ca_key);
@@ -487,7 +439,7 @@ async fn run_server() -> TestServer {
             .unwrap();
     });
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = helpers::tempdir().unwrap();
     let ca_path = dir.path().join("ca.crt");
     let cert_path = dir.path().join("tls.crt");
     let key_path = dir.path().join("tls.key");
@@ -508,6 +460,108 @@ async fn run_server() -> TestServer {
 
 // ── tests ────────────────────────────────────────────────────────────
 
+#[tokio::test]
+async fn provider_create_forwards_labels_for_explicit_and_discovered_credentials() {
+    let ts = run_server().await;
+    Environment::from_pairs(&[("NVIDIA_API_KEY", "nvapi-test-key")])
+        .run_async(async {
+            let labels = vec!["env=dev".to_string(), "team=ml".to_string()];
+            let credentials = vec!["NVIDIA_API_KEY=test-explicit".to_string()];
+            for (name, source, credentials) in [
+                (
+                    "explicit",
+                    run::ProviderCreateCredentialSource::ExplicitCredentials,
+                    credentials.as_slice(),
+                ),
+                (
+                    "discovered",
+                    run::ProviderCreateCredentialSource::Existing,
+                    &[],
+                ),
+            ] {
+                run::provider_create_with_options(run::ProviderCreateOptions {
+                    server: &ts.endpoint,
+                    name,
+                    provider_type: "nvidia",
+                    labels: &labels,
+                    credentials,
+                    credential_source: source,
+                    config: &[],
+                    workspace: "default",
+                    profile_workspace: "",
+                    tls: &ts.tls,
+                })
+                .await
+                .unwrap();
+                let providers = ts.openshell.state.providers.lock().await;
+                let provider = &providers[name];
+                assert_eq!(
+                    provider.metadata.as_ref().unwrap().labels,
+                    HashMap::from([("env".into(), "dev".into()), ("team".into(), "ml".into())])
+                );
+                assert!(provider.credentials.contains_key("NVIDIA_API_KEY"));
+            }
+
+            for label in ["no-equals-sign", "=no-key"] {
+                let err = run::provider_create_with_options(run::ProviderCreateOptions {
+                    server: &ts.endpoint,
+                    name: "invalid",
+                    provider_type: "nvidia",
+                    labels: &[label.into()],
+                    credentials: &credentials,
+                    credential_source: run::ProviderCreateCredentialSource::ExplicitCredentials,
+                    config: &[],
+                    workspace: "default",
+                    profile_workspace: "",
+                    tls: &ts.tls,
+                })
+                .await
+                .unwrap_err();
+                assert!(err.to_string().contains("--label"));
+            }
+            assert!(
+                !ts.openshell
+                    .state
+                    .providers
+                    .lock()
+                    .await
+                    .contains_key("invalid")
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn provider_list_forwards_selector_pagination_and_workspace_scope() {
+    let ts = run_server().await;
+    for all_workspaces in [false, true] {
+        run::provider_list(
+            &ts.endpoint,
+            3,
+            "cursor",
+            "env=dev,team=ml",
+            false,
+            "json",
+            "team-ml",
+            all_workspaces,
+            &ts.tls,
+        )
+        .await
+        .unwrap();
+        let requests = ts.openshell.state.list_requests.lock().await;
+        let request = requests.last().unwrap();
+        assert_eq!(request.page_size, 3);
+        assert_eq!(request.page_token, "cursor");
+        assert_eq!(request.label_selector, "env=dev,team=ml");
+        let expected = if all_workspaces {
+            openshell_core::proto::all_workspaces_selector()
+        } else {
+            openshell_core::proto::workspace_selector("team-ml")
+        };
+        assert_eq!(request.workspace_scope.as_ref(), Some(&expected));
+    }
+}
+
 /// When `--provider nvidia` is passed and a provider named "nvidia" already
 /// exists, `ensure_required_providers` should return it directly without
 /// creating anything new.
@@ -523,8 +577,8 @@ async fn explicit_provider_name_passes_through_when_it_exists() {
     let result = run::ensure_required_providers(
         &mut client,
         &["nvidia".to_string()],
-        &[],
         Some(true), // --auto-providers (should not matter here)
+        "default",
     )
     .await
     .expect("should succeed");
@@ -542,33 +596,36 @@ async fn explicit_provider_name_passes_through_when_it_exists() {
 #[tokio::test]
 async fn explicit_provider_name_auto_creates_when_valid_type() {
     let ts = run_server().await;
-    let _guard = EnvVarGuard::set(&[("NVIDIA_API_KEY", "nvapi-test-key")]);
 
-    let mut client = openshell_cli::tls::grpc_client(&ts.endpoint, &ts.tls)
-        .await
-        .expect("grpc client");
+    Environment::from_pairs(&[("NVIDIA_API_KEY", "nvapi-test-key")])
+        .run_async(async {
+            let mut client = openshell_cli::tls::grpc_client(&ts.endpoint, &ts.tls)
+                .await
+                .expect("grpc client");
 
-    let result = run::ensure_required_providers(
-        &mut client,
-        &["nvidia".to_string()],
-        &[],
-        Some(true), // --auto-providers to skip interactive prompt
-    )
-    .await
-    .expect("should auto-create the provider");
+            let result = run::ensure_required_providers(
+                &mut client,
+                &["nvidia".to_string()],
+                Some(true), // --auto-providers to skip interactive prompt
+                "default",
+            )
+            .await
+            .expect("should auto-create the provider");
 
-    assert_eq!(result, vec!["nvidia".to_string()]);
+            assert_eq!(result, vec!["nvidia".to_string()]);
 
-    // Verify the provider was created on the server with the right type.
-    let providers = ts.openshell.state.providers.lock().await;
-    let provider = providers
-        .get("nvidia")
-        .expect("nvidia provider should exist");
-    assert_eq!(provider.r#type, "nvidia");
-    assert_eq!(
-        provider.credentials.get("NVIDIA_API_KEY"),
-        Some(&"nvapi-test-key".to_string()),
-    );
+            // Verify the provider was created on the server with the right type.
+            let providers = ts.openshell.state.providers.lock().await;
+            let provider = providers
+                .get("nvidia")
+                .expect("nvidia provider should exist");
+            assert_eq!(provider.r#type, "nvidia");
+            assert_eq!(
+                provider.credentials.get("NVIDIA_API_KEY"),
+                Some(&"nvapi-test-key".to_string()),
+            );
+        })
+        .await;
 }
 
 /// When `--provider my-custom-thing` is passed and "my-custom-thing" is not a
@@ -584,8 +641,8 @@ async fn explicit_provider_name_errors_for_unrecognised_name() {
     let err = run::ensure_required_providers(
         &mut client,
         &["my-custom-thing".to_string()],
-        &[],
         Some(true),
+        "default",
     )
     .await
     .expect_err("should fail for unrecognised provider name");
@@ -596,38 +653,9 @@ async fn explicit_provider_name_errors_for_unrecognised_name() {
         "error should mention the name: {msg}"
     );
     assert!(
-        msg.contains("not a recognized provider type"),
+        msg.contains("no provider profile"),
         "error should explain why it failed: {msg}"
     );
-}
-
-/// Inferred types (from the trailing command) that don't exist should be
-/// auto-created, preserving the existing behaviour.
-#[tokio::test]
-async fn inferred_type_auto_creates_provider() {
-    let ts = run_server().await;
-    let _guard = EnvVarGuard::set(&[("ANTHROPIC_API_KEY", "sk-ant-test")]);
-
-    let mut client = openshell_cli::tls::grpc_client(&ts.endpoint, &ts.tls)
-        .await
-        .expect("grpc client");
-
-    let result = run::ensure_required_providers(
-        &mut client,
-        &[],
-        &["claude".to_string()],
-        Some(true), // --auto-providers
-    )
-    .await
-    .expect("should auto-create the inferred provider");
-
-    assert_eq!(result, vec!["claude".to_string()]);
-
-    let providers = ts.openshell.state.providers.lock().await;
-    let provider = providers
-        .get("claude")
-        .expect("claude provider should exist");
-    assert_eq!(provider.r#type, "claude");
 }
 
 /// When `--no-auto-providers` is set, missing explicit providers that would
@@ -635,97 +663,103 @@ async fn inferred_type_auto_creates_provider() {
 #[tokio::test]
 async fn no_auto_providers_skips_missing_explicit_provider() {
     let ts = run_server().await;
-    let _guard = EnvVarGuard::set(&[("NVIDIA_API_KEY", "nvapi-skip-test")]);
 
-    let mut client = openshell_cli::tls::grpc_client(&ts.endpoint, &ts.tls)
-        .await
-        .expect("grpc client");
+    Environment::from_pairs(&[("NVIDIA_API_KEY", "nvapi-skip-test")])
+        .run_async(async {
+            let mut client = openshell_cli::tls::grpc_client(&ts.endpoint, &ts.tls)
+                .await
+                .expect("grpc client");
 
-    let result = run::ensure_required_providers(
-        &mut client,
-        &["nvidia".to_string()],
-        &[],
-        Some(false), // --no-auto-providers
-    )
-    .await
-    .expect("should succeed with empty list");
+            let result = run::ensure_required_providers(
+                &mut client,
+                &["nvidia".to_string()],
+                Some(false), // --no-auto-providers
+                "default",
+            )
+            .await
+            .expect("should succeed with empty list");
 
-    assert!(
-        result.is_empty(),
-        "skipped providers should not appear in the result"
-    );
+            assert!(
+                result.is_empty(),
+                "skipped providers should not appear in the result"
+            );
 
-    let providers = ts.openshell.state.providers.lock().await;
-    assert!(
-        providers.is_empty(),
-        "no providers should be created when --no-auto-providers is set"
-    );
+            let providers = ts.openshell.state.providers.lock().await;
+            assert!(
+                providers.is_empty(),
+                "no providers should be created when --no-auto-providers is set"
+            );
+        })
+        .await;
 }
 
-/// Both explicit names and inferred types should be resolved together,
-/// deduplicating providers that appear in both lists.
+/// Several explicit providers are all resolved and created.
 #[tokio::test]
-async fn explicit_and_inferred_providers_combined() {
+async fn multiple_explicit_providers_combined() {
     let ts = run_server().await;
-    let _guard = EnvVarGuard::set(&[
+
+    Environment::from_pairs(&[
         ("NVIDIA_API_KEY", "nvapi-combo"),
         ("ANTHROPIC_API_KEY", "sk-ant-combo"),
-    ]);
+    ])
+    .run_async(async {
+        let mut client = openshell_cli::tls::grpc_client(&ts.endpoint, &ts.tls)
+            .await
+            .expect("grpc client");
 
-    let mut client = openshell_cli::tls::grpc_client(&ts.endpoint, &ts.tls)
+        let result = run::ensure_required_providers(
+            &mut client,
+            &["nvidia".to_string(), "claude-code".to_string()],
+            Some(true),
+            "default",
+        )
         .await
-        .expect("grpc client");
+        .expect("should create both providers");
 
-    let result = run::ensure_required_providers(
-        &mut client,
-        &["nvidia".to_string()],
-        &["claude".to_string()],
-        Some(true),
-    )
-    .await
-    .expect("should create both providers");
+        assert_eq!(result.len(), 2);
+        assert!(result.contains(&"nvidia".to_string()));
+        assert!(result.contains(&"claude-code".to_string()));
 
-    assert_eq!(result.len(), 2);
-    assert!(result.contains(&"nvidia".to_string()));
-    assert!(result.contains(&"claude".to_string()));
-
-    let providers = ts.openshell.state.providers.lock().await;
-    assert_eq!(providers.len(), 2);
-    assert!(providers.contains_key("nvidia"));
-    assert!(providers.contains_key("claude"));
+        let providers = ts.openshell.state.providers.lock().await;
+        assert_eq!(providers.len(), 2);
+        assert!(providers.contains_key("nvidia"));
+        assert!(providers.contains_key("claude-code"));
+    })
+    .await;
 }
 
-/// When an explicit provider name matches an inferred type, the provider
-/// should only appear once in the result.
+/// A provider named twice appears only once in the result.
 #[tokio::test]
-async fn explicit_and_inferred_deduplicates() {
+async fn repeated_explicit_provider_deduplicates() {
     let ts = run_server().await;
-    let _guard = EnvVarGuard::set(&[("NVIDIA_API_KEY", "nvapi-dedup")]);
 
-    let mut client = openshell_cli::tls::grpc_client(&ts.endpoint, &ts.tls)
-        .await
-        .expect("grpc client");
+    Environment::from_pairs(&[("NVIDIA_API_KEY", "nvapi-dedup")])
+        .run_async(async {
+            let mut client = openshell_cli::tls::grpc_client(&ts.endpoint, &ts.tls)
+                .await
+                .expect("grpc client");
 
-    // Both explicit and inferred want "nvidia".
-    let result = run::ensure_required_providers(
-        &mut client,
-        &["nvidia".to_string()],
-        &["nvidia".to_string()],
-        Some(true),
-    )
-    .await
-    .expect("should succeed");
+            let result = run::ensure_required_providers(
+                &mut client,
+                &["nvidia".to_string(), "nvidia".to_string()],
+                Some(true),
+                "default",
+            )
+            .await
+            .expect("should succeed");
 
-    assert_eq!(
-        result,
-        vec!["nvidia".to_string()],
-        "nvidia should appear exactly once"
-    );
+            assert_eq!(
+                result,
+                vec!["nvidia".to_string()],
+                "nvidia should appear exactly once"
+            );
 
-    let providers = ts.openshell.state.providers.lock().await;
-    assert_eq!(
-        providers.len(),
-        1,
-        "only one provider should be created on the server"
-    );
+            let providers = ts.openshell.state.providers.lock().await;
+            assert_eq!(
+                providers.len(),
+                1,
+                "only one provider should be created on the server"
+            );
+        })
+        .await;
 }

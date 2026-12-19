@@ -5,7 +5,7 @@
 
 [build]
 description = "Build the whole project"
-depends = ["build:rust:workspace", "build:docker", "build:python:wheel"]
+depends = ["build:rust:workspace", "build:docker"]
 
 ["build:rust"]
 description = "Alias for build:rust:workspace"
@@ -14,7 +14,7 @@ hide = true
 
 ["build:rust:workspace"]
 description = "Build all Rust crates"
-run = "cargo build --workspace"
+run = "cargo build --workspace --features experimental"
 hide = true
 
 ["build:release"]
@@ -37,18 +37,29 @@ description = "Clean build artifacts"
 run = "cargo clean"
 
 [fmt]
-description = "Format Rust and Python code"
-depends = ["rust:format", "python:format"]
+description = "Format code"
+depends = ["rust:format", "python:format", "markdown:format"]
 hide = true
 
 [lint]
 description = "Run repository lint checks"
-depends = ["license:check", "rust:format:check", "rust:lint", "python:format:check", "python:lint", "helm:lint"]
+depends = [
+  "license:check",
+  "rust:format:check",
+  "rust:lockfiles:check",
+  "rust:lint",
+  "python:format:check",
+  "python:lint",
+  "helm:lint",
+  "helm:docs:check",
+  "markdown:lint",
+  "proto:lint",
+]
 hide = true
 
 [ci]
 description = "Run full checks (lint, compile/type checks, and tests)"
-depends = ["lint", "check", "test"]
+depends = ["lint", "check", "test", "rust:deny:policy"]
 
 [all]
 description = "Alias for ci"
@@ -56,6 +67,6 @@ depends = ["ci"]
 hide = true
 
 ["pre-commit"]
-description = "Alias for ci"
-depends = ["ci"]
+description = "Run lint, formatting, and license checks"
+depends = ["fmt", "lint"]
 hide = true

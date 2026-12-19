@@ -1,6 +1,8 @@
 ---
 name: create-github-pr
 description: Create GitHub pull requests using the gh CLI. Use when the user wants to create a new PR, submit code for review, or open a pull request. Trigger keywords - create PR, pull request, new PR, submit for review, code review.
+metadata:
+  internal: true
 ---
 
 # Create GitHub Pull Request
@@ -11,17 +13,49 @@ Create pull requests on GitHub using the `gh` CLI.
 
 - The `gh` CLI must be authenticated (`gh auth status`)
 - You must have commits on a branch that's pushed to the remote
-- Branch should follow naming convention: `<issue-number>-<description>/<username>`
+- Every PR must close an existing issue, except automated dependency updates and build or flaky-test fixes from authors with write access, as described in `CONTRIBUTING.md`. Follow Branch Names in `CONTRIBUTING.md` for contributor branch names.
 
 ## Before Creating a PR
 
-### Run Pre-commit Checks
+### Verify Contributor Access and Issue Acceptance
 
-Run the local pre-commit task before opening a PR:
+Before pushing or creating a PR (including a draft), verify the author's access
+to the target repository, not their fork. For the authenticated `gh` user:
 
 ```bash
-mise run pre-commit
+gh repo view OWNER/REPO --json nameWithOwner,viewerPermission
+gh issue view ISSUE_NUMBER --repo OWNER/REPO --json number,url,labels
 ```
+
+Authors with verified `WRITE`, `MAINTAIN`, or `ADMIN` access may proceed without
+`state:accepted`; keep the issue link. Do not add access or acceptance evidence
+to the PR description. Everyone else
+must link at least one target-repository issue and have `state:accepted` on each.
+Otherwise, preserve local work and report which issue needs acceptance. A direct
+request, roadmap placement, or other labels do not bypass this gate.
+
+When acting for another author, verify their permissions. Resolve failed lookups
+before proceeding; retry sandbox network failures outside the sandbox before
+reporting an authentication problem.
+
+### Check Config Documentation
+
+If the branch changes gateway TOML parsing, `[openshell.gateway]` fields,
+`[openshell.drivers.<name>]` fields, driver config defaults, or Helm rendering
+of `gateway.toml`, verify that `docs/how-it-works/gateways/configuration.mdx` is updated
+in the same branch. If the change affects user-facing compute-driver setup,
+also update `docs/how-it-works/sandboxes/runtimes.mdx` or the relevant
+deployment docs.
+
+### Check Agent Infrastructure
+
+Use the `sync-agent-infra` skill's maintenance map to identify related skill updates when the branch changes behavior, commands, or development workflows. Run its full consistency check when the branch adds, removes, or renames skills or crates; changes workflow relationships or skill coverage; modifies issue or PR templates; or changes agent cross-references. Resolve any drift before creating the PR.
+
+### Verify the Affected Areas
+
+Use the verification guidance in `CONTRIBUTING.md` to select checks for the changed files and behavior. Guidance, skills, and template changes need applicable Markdown, YAML, link, and consistency checks. Run Rust or SDK suites when those components or their dependencies can be affected. Shared APIs, schemas, dependencies, and build changes may require broader checks even when component source files are unchanged.
+
+`mise run ci` and `mise run pre-commit` are broad convenience tasks, not blanket PR prerequisites. Broaden validation only for a concrete remaining risk or failed check, and report what actually ran.
 
 ### Verify Branch State
 
@@ -34,19 +68,11 @@ Before creating a PR, verify:
    git branch --show-current
    ```
 
-2. **Branch follows naming convention** - Format: `<issue-number>-<description>/<initials>`
+2. **Branch follows naming convention** - Follow Branch Names in `CONTRIBUTING.md`, including the exceptions for generated branches and private security work.
 
    ```bash
-   # Example: 1234-add-pagination/jd
+   # Example: feat/1234-add-pagination/octocat
    git branch --show-current
-   ```
-
-3. **Consider squashing commits** - For cleaner history, squash related commits before pushing:
-
-   ```bash
-   # Squash last N commits into one
-   git reset --soft HEAD~N
-   git commit -m "feat(component): description"
    ```
 
 ### Push Your Branch
@@ -99,49 +125,34 @@ gh pr create --title "PR title" --body "PR description"
 - `refactor(models): simplify deployment logic`
 - `chore(ci): update Python version in pipeline`
 
-## Required PR Fields
-
-Every PR **must** have:
-
-1. **Assignee** - Always assign to yourself
-
-## Assignee and Reviewer
-
-### Always Assign to Yourself
-
-**Every PR must be assigned to the user creating it.** Use the `--assignee` flag:
-
-```bash
-gh pr create --title "Title" --assignee "@me"
-```
-
 ### Link to an Issue
 
-Use `Closes #<issue-number>` in the body to auto-close the issue when merged:
+Every PR must close its own issue, except automated dependency updates and build or flaky-test fixes from authors with write access; both follow the exceptions in `CONTRIBUTING.md`. A PR without an issue describes the failure it fixes in the Related Issue section. Otherwise, verify that the issue exists, remains open, and covers the PR scope. Use `Closes #<issue-number>` in the body so merge closes it:
 
 ```bash
 gh pr create \
-  --title "Fix validation error for empty requests" \
-  --assignee "@me" \
-  --body "Closes #123
+  --title "fix(cli): validate empty requests" \
+  --body "## Summary
 
-## Summary
-- Added validation for empty request bodies
-- Returns 400 instead of 500"
+Validate empty request bodies.
+
+## Related Issue
+
+Closes #123
+
+## Changes
+
+- Return 400 instead of 500"
 ```
+
+If the work needs multiple PRs, create a separate closable issue for each PR. A higher-level tracking issue may link the component issues, but no PR should close that tracking issue until all its work is complete. Follow `SECURITY.md` for vulnerability disclosure.
 
 ### Create as Draft
 
 For work-in-progress that's not ready for review:
 
 ```bash
-gh pr create --draft --title "WIP: New feature" --assignee "@me"
-```
-
-### With Labels
-
-```bash
-gh pr create --title "Title" --label "area:cli" --label "topic:security"
+gh pr create --draft --title "WIP: New feature"
 ```
 
 ### Target a Different Branch
@@ -161,35 +172,38 @@ PR descriptions must follow the project's [PR template](.github/PULL_REQUEST_TEM
 <!-- 1-3 sentences: what this PR does and why -->
 
 ## Related Issue
-<!-- Fixes #NNN or Closes #NNN -->
+<!-- Closes #NNN; this issue covers the scope of this PR -->
 
 ## Changes
 <!-- Bullet list of key changes -->
 
+## Release Notes
+<!-- Optional: a few short, easy-to-read sentences about the user-facing change -->
+
 ## Testing
 <!-- What testing was done? -->
-- [ ] `mise run pre-commit` passes
-- [ ] Unit tests added/updated
+- [ ] Checks appropriate to the affected code and behavior pass
+- [ ] Unit tests added/updated (if applicable)
 - [ ] E2E tests added/updated (if applicable)
 
 ## Checklist
 - [ ] Follows Conventional Commits
 - [ ] Commits are signed off (DCO)
-- [ ] Architecture docs updated (if applicable)
 ```
 
 Populate the testing checklist based on what was actually run. Check boxes for steps that were completed.
+Keep the Release Notes section concise, with only a few easy-to-read sentences.
+Leave it empty when the summary already captures the user-facing change.
 
 ## Example PR (Complete)
 
 ```bash
 gh pr create \
   --title "feat(cli): add pagination to sandbox list" \
-  --assignee "@me" \
   --body "$(cat <<'EOF'
 ## Summary
 
-Add `--limit` and `--offset` flags to `openshell sandbox list` for pagination.
+Add `--page-size` and `--page-token` flags to `openshell sandbox list` for continuation-token pagination.
 
 ## Related Issue
 
@@ -197,13 +211,17 @@ Closes #456
 
 ## Changes
 
-- Added `offset` and `limit` query parameters to the sandbox list API call
-- Default limit is 20, max is 100
-- Response includes `total_count` field
+- Added `page_size` and `page_token` fields to the sandbox list API call
+- Default page size is 100, max is 1,000
+- Structured responses include `next_page_token`
+
+## Release Notes
+
+Sandbox list results can now be paged through with `--page-size` and `--page-token`.
 
 ## Testing
 
-- [x] `mise run pre-commit` passes
+- [x] Relevant CLI format, lint, and unit checks pass
 - [x] Unit tests added/updated
 - [ ] E2E tests added/updated (if applicable)
 
@@ -211,7 +229,6 @@ Closes #456
 
 - [x] Follows Conventional Commits
 - [x] Commits are signed off (DCO)
-- [ ] Architecture docs updated (if applicable)
 EOF
 )"
 ```
@@ -222,7 +239,6 @@ EOF
 | ------------------- | ------------------------------------------ |
 | `--title, -t`       | PR title (use conventional commit format)  |
 | `--body, -b`        | PR description                             |
-| `--assignee, -a`    | Assign to user (use `@me` for yourself)    |
 | `--reviewer, -r`    | Request review from user                   |
 | `--draft`           | Create as draft (WIP)                      |
 | `--label, -l`       | Add label (can use multiple times)         |
@@ -230,15 +246,31 @@ EOF
 | `--head, -H`        | Source branch (default: current)           |
 | `--web`             | Open in browser after creation             |
 
+## Labels
+
+Apply exactly one `area:` label and any relevant `topic:` labels. Choose them from
+the `### area:*` and `### topic:*` headings in `REVIEWERS.md`, reading each
+section's description against the files you changed. Do not choose from
+`gh label list`: it contains legacy labels such as `area:gateway` that have no
+reviewer roster, so they request no reviewers.
+
 ## After Creating
 
 The command outputs the PR URL and number.
+
+Rerun `PR Issue Acceptance` after linked issue labels change; it does not refresh
+automatically on issue-label events.
 
 **Display the URL using markdown link syntax** so it's easily clickable:
 
 ```
 Created PR [#123](https://github.com/OWNER/REPO/pull/123)
 ```
+
+Follow the shared [accepted-work definition](../../../CONTRIBUTING.md#accepted-work)
+and [Labeling and Notifications](../../../CONTRIBUTING.md#labeling-and-notifications)
+when applying classification labels. Review-readiness applies the acceptance label
+to qualifying PRs when they open; this does not replace existing PR requirements.
 
 ### Monitor Workflow Run (Optional)
 

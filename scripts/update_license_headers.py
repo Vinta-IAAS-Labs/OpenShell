@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -27,9 +28,6 @@ from pathlib import Path
 # Configuration
 # ---------------------------------------------------------------------------
 
-COPYRIGHT_TEXT = (
-    "Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved."
-)
 LICENSE_ID = "Apache-2.0"
 
 # Map file extensions to their line-comment prefix.
@@ -42,17 +40,39 @@ COMMENT_STYLES: dict[str, str] = {
     ".yaml": "#",
     ".yml": "#",
     ".rego": "#",
+    ".ts": "//",
+    ".tsx": "//",
+    ".mts": "//",
+    ".cts": "//",
+    ".mjs": "//",
+    ".css": "/*",
+    ".in": "#",
+    ".service": "#",
+    ".tpl": "#",
+}
+
+# Extensionless source files that cannot be identified by suffix.
+FILE_COMMENT_STYLES: dict[str, str] = {
+    "scripts/bin/openshell": "#",
+}
+
+# Some consumer formats do not support comments. Keep SPDX data in
+# REUSE-compatible sidecars so these files remain valid inputs.
+SIDECAR_LICENSE_FILES: set[str] = {
+    "scripts/keycloak-realm.json",
+    "sdk/conformance/oauth-client-credentials.json",
+    "sdk/conformance/oidc-token-bundle.json",
 }
 
 # Directories to skip entirely (relative to repo root).
 EXCLUDE_DIRS: set[str] = {
     "target",
-    "e2e/rust/target",
+    "plans",
+    "architecture/plans",
+    "scripts/lint-mermaid/node_modules",
     ".venv",
     ".git",
     ".cache",
-    "python/openshell/_proto",
-    "deploy/helm/openshell/templates",
 }
 
 # Individual filenames to skip.
@@ -75,11 +95,10 @@ EXCLUDE_DIR_PREFIXES: tuple[str, ...] = (
 
 
 def make_header(comment: str) -> str:
-    """Return the two-line SPDX header for a given comment prefix."""
-    return (
-        f"{comment} SPDX-FileCopyrightText: {COPYRIGHT_TEXT}\n"
-        f"{comment} SPDX-License-Identifier: {LICENSE_ID}\n"
-    )
+    """Return the SPDX license header for a given comment prefix."""
+    if comment == "/*":
+        return f"/*\n * SPDX-License-Identifier: {LICENSE_ID}\n */\n"
+    return f"{comment} SPDX-License-Identifier: {LICENSE_ID}\n"
 
 
 # ---------------------------------------------------------------------------
@@ -99,7 +118,11 @@ def find_repo_root() -> Path:
 
 def is_excluded(rel: Path) -> bool:
     """Return True if a path should be skipped."""
-    rel_str = str(rel)
+    rel_str = rel.as_posix()
+
+    # Vendored dependencies never carry our headers, at any depth.
+    if "node_modules" in rel.parts:
+        return True
 
     # Exact filename exclusions.
     if rel.name in EXCLUDE_FILES:
@@ -111,11 +134,48 @@ def is_excluded(rel: Path) -> bool:
             return True
 
     # Prefix exclusions (CI config, editor config).
-    for prefix in EXCLUDE_DIR_PREFIXES:
-        if rel_str.startswith(prefix):
-            return True
+    return any(rel_str.startswith(prefix) for prefix in EXCLUDE_DIR_PREFIXES)
 
-    return False
+
+def git_candidate_files(root: Path) -> list[Path] | None:
+    """Return Git-tracked and unignored files, or None if Git is unavailable."""
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ],
+            check=True,
+            capture_output=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+    files = []
+    for raw_path in result.stdout.split(b"\0"):
+        if raw_path:
+            files.append(Path(os.fsdecode(raw_path)))
+    return files
+
+
+def is_git_ignored(root: Path, rel: Path) -> bool:
+    """Return True if Git ignore rules exclude a path."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), "check-ignore", "-q", "--", str(rel)],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return False
+    return result.returncode == 0
 
 
 def is_dockerfile(path: Path) -> bool:
@@ -125,6 +185,8 @@ def is_dockerfile(path: Path) -> bool:
 
 def get_comment_style(path: Path) -> str | None:
     """Return the comment prefix for a file, or None if unsupported."""
+    if path.as_posix() in FILE_COMMENT_STYLES:
+        return FILE_COMMENT_STYLES[path.as_posix()]
     if is_dockerfile(path):
         return "#"
     return COMMENT_STYLES.get(path.suffix)
@@ -133,6 +195,22 @@ def get_comment_style(path: Path) -> str | None:
 def discover_files(root: Path) -> list[Path]:
     """Walk the repo and return all files that should have headers."""
     results = []
+
+    git_files = git_candidate_files(root)
+    if git_files is not None:
+        for rel in git_files:
+            path = root / rel
+            if not path.is_file():
+                continue
+            if is_excluded(rel):
+                continue
+            if (
+                get_comment_style(rel) is not None
+                or rel.as_posix() in SIDECAR_LICENSE_FILES
+            ):
+                results.append(path)
+        return sorted(results)
+
     for dirpath, dirnames, filenames in os.walk(root):
         rel_dir = Path(dirpath).relative_to(root)
 
@@ -144,7 +222,10 @@ def discover_files(root: Path) -> list[Path]:
             rel = fpath.relative_to(root)
             if is_excluded(rel):
                 continue
-            if get_comment_style(rel) is not None:
+            if (
+                get_comment_style(rel) is not None
+                or rel.as_posix() in SIDECAR_LICENSE_FILES
+            ):
                 results.append(fpath)
 
     return sorted(results)
@@ -158,11 +239,8 @@ SPDX_MARKER = "SPDX-License-Identifier"
 
 
 def has_header(lines: list[str]) -> bool:
-    """Check if the SPDX header is present in the first 10 lines."""
-    for line in lines[:10]:
-        if SPDX_MARKER in line:
-            return True
-    return False
+    """Check if the SPDX license identifier is in the first 10 lines."""
+    return any(f"{SPDX_MARKER}: {LICENSE_ID}" in line for line in lines[:10])
 
 
 def find_insertion_point(lines: list[str], path: Path) -> int:
@@ -218,6 +296,26 @@ def insert_header(content: str, comment: str, path: Path) -> str:
 def process_file(path: Path, root: Path, *, check: bool, verbose: bool) -> bool:
     """Process a single file. Returns True if the file is compliant."""
     rel = path.relative_to(root)
+
+    if rel.as_posix() in SIDECAR_LICENSE_FILES:
+        sidecar = path.with_name(f"{path.name}.license")
+        lines = (
+            sidecar.read_text(encoding="utf-8").splitlines()
+            if sidecar.exists()
+            else []
+        )
+        if has_header(lines):
+            if verbose:
+                print(f"  ok: {rel} ({sidecar.name})")
+            return True
+        if check:
+            print(f"  MISSING: {rel} ({sidecar.name})")
+            return False
+        sidecar.write_text(f"{SPDX_MARKER}: {LICENSE_ID}\n", encoding="utf-8")
+        if verbose:
+            print(f"  added: {rel} ({sidecar.name})")
+        return True
+
     comment = get_comment_style(rel)
     if comment is None:
         return True
@@ -274,10 +372,16 @@ def main() -> int:
             p = p.resolve()
             if not p.is_file():
                 continue
-            rel = p.relative_to(root)
-            if is_excluded(rel):
+            try:
+                rel = p.relative_to(root)
+            except ValueError:
                 continue
-            if get_comment_style(rel) is not None:
+            if is_excluded(rel) or is_git_ignored(root, rel):
+                continue
+            if (
+                get_comment_style(rel) is not None
+                or rel.as_posix() in SIDECAR_LICENSE_FILES
+            ):
                 files.append(p)
     else:
         files = discover_files(root)
@@ -299,7 +403,6 @@ def main() -> int:
         print("All files have SPDX headers.")
         return 0
 
-    added = len(missing)  # In non-check mode, missing list is empty; count via verbose
     print("Done.")
     return 0
 

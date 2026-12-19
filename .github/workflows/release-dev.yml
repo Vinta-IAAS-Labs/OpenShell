@@ -6,8 +6,12 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
+  packages: read
+
+concurrency:
+  group: release-dev
+  cancel-in-progress: false
 
 defaults:
   run:
@@ -19,20 +23,22 @@ jobs:
   # ---------------------------------------------------------------------------
   compute-versions:
     name: Compute Versions
-    runs-on: build-amd64
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     container:
-      image: ghcr.io/nvidia/openshell/ci:latest
+      image: ghcr.io/ai-openshell/openshell/ci:82e753ba3ffdfb40c118e7cb416ced7f350381d5@sha256:d816f3b4b2de675928e2ecfd26ec6b937be35fe9986542c87d440bc3de5a29de
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
     outputs:
       python_version: ${{ steps.v.outputs.python }}
+      docs_version: ${{ steps.v.outputs.docs_version }}
       cargo_version: ${{ steps.v.outputs.cargo }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Mark workspace safe for git
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -44,310 +50,308 @@ jobs:
         id: v
         run: |
           set -euo pipefail
-          echo "python=$(uv run python tasks/scripts/release.py get-version --python)" >> "$GITHUB_OUTPUT"
-          echo "cargo=$(uv run python tasks/scripts/release.py get-version --cargo)" >> "$GITHUB_OUTPUT"
+          python_version=$(uv run python tasks/scripts/release.py get-version --dev --python)
+          {
+            echo "python=${python_version}"
+            echo "docs_version=${python_version%%+*}"
+            echo "cargo=$(uv run python tasks/scripts/release.py get-version --dev --cargo)"
+          } >> "$GITHUB_OUTPUT"
 
-  build-gateway:
-    needs: [compute-versions]
-    uses: ./.github/workflows/docker-build.yml
+  build-binaries-linux:
+    needs: compute-versions
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-binaries-linux.yml
     with:
-      component: gateway
       cargo-version: ${{ needs.compute-versions.outputs.cargo_version }}
+      supervisor-image-tag: dev
+      checkout-ref: ${{ github.sha }}
+      experimental: true
+    secrets:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
-  build-cluster:
-    needs: [compute-versions]
-    uses: ./.github/workflows/docker-build.yml
+  build-binaries-macos:
+    needs: compute-versions
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-binaries-macos.yml
     with:
-      component: cluster
       cargo-version: ${{ needs.compute-versions.outputs.cargo_version }}
+      supervisor-image-tag: dev
+      checkout-ref: ${{ github.sha }}
+      experimental: true
+    secrets:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
-  e2e:
-    needs: [build-gateway, build-cluster]
-    uses: ./.github/workflows/e2e-test.yml
+  package-binaries:
+    needs: [build-binaries-linux, build-binaries-macos]
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/package-release-binaries.yml
     with:
-      image-tag: ${{ github.sha }}
-      runner: build-arm64
+      checkout-ref: ${{ github.sha }}
+
+  build-images:
+    needs: [build-binaries-linux, build-binaries-macos]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/build-images.yml
+    with:
+      checkout-ref: ${{ github.sha }}
+      experimental: true
+
+  prepare-integration:
+    needs: [build-binaries-linux, build-binaries-macos, build-images]
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    uses: ./.github/workflows/prepare-integration-inputs.yml
+
+  # The same program Branch E2E builds, published with the test inputs.
+  build-conformance:
+    needs: [compute-versions]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-conformance.yml
+    with:
+      checkout-ref: ${{ github.sha }}
+    secrets:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+  # Immutable per-commit copy of the test inputs for downstream repositories.
+  publish-test-inputs:
+    needs: [prepare-integration, build-conformance]
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    uses: ./.github/workflows/publish-test-inputs.yml
+    with:
+      source-sha: ${{ needs.prepare-integration.outputs.source_sha }}
+
+  conformance-integration:
+    needs: prepare-integration
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    uses: ./.github/workflows/e2e-suites.yml
+    with:
+      family: conformance
+      cancel-in-progress: false
+      source-sha: ${{ needs.prepare-integration.outputs.source_sha }}
+      integration-inputs-artifact-id: ${{ needs.prepare-integration.outputs.integration_inputs_artifact_id }}
+    secrets:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+  continuity-integration:
+    needs: prepare-integration
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    uses: ./.github/workflows/e2e-suites.yml
+    with:
+      family: continuity
+      cancel-in-progress: false
+      source-sha: ${{ needs.prepare-integration.outputs.source_sha }}
+      integration-inputs-artifact-id: ${{ needs.prepare-integration.outputs.integration_inputs_artifact_id }}
+    secrets:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+  feature-specific-integration:
+    needs: prepare-integration
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    uses: ./.github/workflows/e2e-suites.yml
+    with:
+      family: features
+      cancel-in-progress: false
+      source-sha: ${{ needs.prepare-integration.outputs.source_sha }}
+      integration-inputs-artifact-id: ${{ needs.prepare-integration.outputs.integration_inputs_artifact_id }}
+    secrets:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
   tag-ghcr-dev:
-    name: Tag GHCR Images as Dev
-    needs: [build-gateway, build-cluster]
-    runs-on: build-amd64
+    name: Promote Dev Images to Quay
+    needs: [build-images, release-dev]
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # Only jobs in this environment can trade their OIDC token for the Quay robot.
+    environment: release
+    # GitHub-hosted runners also ship podman, which the engine helper
+    # prefers; verify-image-sbom.sh needs Docker's buildx imagetools.
+    env:
+      CONTAINER_ENGINE: docker
+    permissions:
+      contents: read
+      id-token: write
+      packages: read
     steps:
-      - name: Log in to GHCR
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Tag images as dev
+      - name: Download image archives
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: image-*
+          path: artifacts/
+          merge-multiple: true
+
+      - name: Log in to the CI registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+
+      - name: Log in to Quay
+        uses: ai-openshell/workflows/quay-login@96e33d5551ba4e706203648eb90710c48466e543 # main
+        with:
+          robot: ai-openshell+openshell_release
+          clients: docker
+
+      # The SHA tag backs the 0.0.0-dev.<sha> chart, which pins appVersion to it.
+      - name: Promote images as dev
+        env:
+          SOURCE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          REGISTRY="ghcr.io/nvidia/openshell"
-          for component in gateway cluster; do
-            echo "Tagging ${REGISTRY}/${component}:${{ github.sha }} as dev..."
+          CI_REGISTRY="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/openshell"
+          for component in gateway sandbox supervisor service-router-envoy; do
+            # The SHA tag in the CI registry can be another run's build.
+            digest="$(tar -xOf "artifacts/images/${component}.tar" index.json | jq -er '.manifests[0].digest')"
+            echo "Promoting ${CI_REGISTRY}/${component}@${digest} to quay.io/ai-openshell/${component}..."
             docker buildx imagetools create \
               --prefer-index=false \
-              -t "${REGISTRY}/${component}:dev" \
-              "${REGISTRY}/${component}:${{ github.sha }}"
+              -t "quay.io/ai-openshell/${component}:${SOURCE_SHA}" \
+              -t "quay.io/ai-openshell/${component}:dev" \
+              "${CI_REGISTRY}/${component}@${digest}"
+            tasks/scripts/verify-image-sbom.sh "quay.io/ai-openshell/${component}:dev" --require-cargo
           done
 
-  build-python-wheels:
-    name: Stage Python Wheels
-    needs: [compute-versions]
-    runs-on: build-amd64
-    timeout-minutes: 120
-    outputs:
-      wheel_version: ${{ needs.compute-versions.outputs.python_version }}
-      wheel_filenames: ${{ steps.filenames.outputs.wheel_filenames }}
-    container:
-      image: ghcr.io/nvidia/openshell/ci:latest
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-      options: --privileged
-      volumes:
-        - /var/run/docker.sock:/var/run/docker.sock
-    env:
-      MISE_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      SCCACHE_MEMCACHED_ENDPOINT: ${{ vars.SCCACHE_MEMCACHED_ENDPOINT }}
-      OPENSHELL_IMAGE_TAG: dev
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Log in to GHCR
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-
-      - name: Set up Docker Buildx
-        uses: ./.github/actions/setup-buildx
-
-      - name: Mark workspace safe for git
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
-      - name: Sync Python dependencies
-        run: uv sync
-
-      - name: Build Python wheels
-        run: |
-          set -euo pipefail
-          OPENSHELL_CARGO_VERSION="${{ needs.compute-versions.outputs.cargo_version }}" mise run python:build:multiarch
-          OPENSHELL_CARGO_VERSION="${{ needs.compute-versions.outputs.cargo_version }}" mise run python:build:macos
-          ls -la target/wheels/*.whl
-
-      - name: Capture wheel filenames
-        id: filenames
-        run: |
-          set -euo pipefail
-          WHEEL_FILENAMES=$(ls target/wheels/*.whl | xargs -n1 basename | paste -sd, -)
-          echo "wheel_filenames=${WHEEL_FILENAMES}" >> "$GITHUB_OUTPUT"
-
-      - name: Upload wheel artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: python-wheels
-          path: target/wheels/*.whl
-          retention-days: 5
+  # Floating dev references keep the Code Scanning categories stable, so each
+  # scan replaces the previous one and fixed findings close.
+  trivy:
+    name: Scan Dev Images and Charts
+    needs: [tag-ghcr-dev, release-helm]
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+    uses: ./.github/workflows/trivy-scan.yml
+    with:
+      images: |
+        quay.io/ai-openshell/gateway:dev
+        quay.io/ai-openshell/sandbox:dev
+        quay.io/ai-openshell/supervisor:dev
+        quay.io/ai-openshell/service-router-envoy:dev
+      charts: |
+        oci://quay.io/ai-openshell/charts/openshell:0.0.0-dev
+        oci://quay.io/ai-openshell/charts/openshell-workspace:0.0.0-dev
+    secrets:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
   # ---------------------------------------------------------------------------
-  # Build CLI binaries (Linux musl — static, native on each arch)
-  # ---------------------------------------------------------------------------
-  build-cli-linux:
-    name: Build CLI (Linux ${{ matrix.arch }})
-    needs: [compute-versions]
-    strategy:
-      matrix:
-        include:
-          - arch: amd64
-            runner: build-amd64
-            target: x86_64-unknown-linux-musl
-          - arch: arm64
-            runner: build-arm64
-            target: aarch64-unknown-linux-musl
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    container:
-      image: ghcr.io/nvidia/openshell/ci:latest
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-      options: --privileged
-    env:
-      MISE_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      SCCACHE_MEMCACHED_ENDPOINT: ${{ vars.SCCACHE_MEMCACHED_ENDPOINT }}
-      OPENSHELL_IMAGE_TAG: dev
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Mark workspace safe for git
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
-      - name: Fetch tags
-        run: git fetch --tags --force
-
-      - name: Install tools
-        run: mise install
-
-      - name: Cache Rust target and registry
-        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
-        with:
-          shared-key: cli-musl-${{ matrix.arch }}
-          cache-directories: .cache/sccache
-          cache-targets: "true"
-
-      - name: Install musl toolchain
-        run: |
-          set -euo pipefail
-          apt-get update
-          apt-get install -y --no-install-recommends musl-tools
-          rm -rf /var/lib/apt/lists/*
-
-      - name: Add Rust musl target
-        run: mise x -- rustup target add ${{ matrix.target }}
-
-      - name: Scope workspace to CLI crates
-        run: |
-          set -euo pipefail
-          # Remove workspace members that are not needed for openshell-cli.
-          # This avoids Cargo feature-unification pulling in aws-lc-sys (via
-          # russh in openshell-sandbox / openshell-server).
-          sed -i 's|members = \["crates/\*"\]|members = ["crates/openshell-cli", "crates/openshell-core", "crates/openshell-bootstrap", "crates/openshell-policy", "crates/openshell-providers", "crates/openshell-tui"]|' Cargo.toml
-
-      - name: Patch workspace version
-        if: needs.compute-versions.outputs.cargo_version != ''
-        run: |
-          set -euo pipefail
-          sed -i -E '/^\[workspace\.package\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*".*"/version = "'"${{ needs.compute-versions.outputs.cargo_version }}"'"/}' Cargo.toml
-
-      - name: Build ${{ matrix.target }}
-        run: mise x -- cargo build --release --target ${{ matrix.target }} -p openshell-cli
-
-      - name: sccache stats
-        if: always()
-        run: mise x -- sccache --show-stats
-
-      - name: Package binary
-        run: |
-          set -euo pipefail
-          mkdir -p artifacts
-          tar -czf artifacts/openshell-${{ matrix.target }}.tar.gz \
-            -C target/${{ matrix.target }}/release openshell
-          ls -lh artifacts/
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: cli-linux-${{ matrix.arch }}
-          path: artifacts/*.tar.gz
-          retention-days: 5
-
-  # ---------------------------------------------------------------------------
-  # Build CLI binary (macOS aarch64 via osxcross)
-  # ---------------------------------------------------------------------------
-  build-cli-macos:
-    name: Build CLI (macOS)
-    needs: [compute-versions]
-    runs-on: build-amd64
-    timeout-minutes: 60
-    container:
-      image: ghcr.io/nvidia/openshell/ci:latest
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-      options: --privileged
-      volumes:
-        - /var/run/docker.sock:/var/run/docker.sock
-    env:
-      MISE_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      SCCACHE_MEMCACHED_ENDPOINT: ${{ vars.SCCACHE_MEMCACHED_ENDPOINT }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Mark workspace safe for git
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
-      - name: Fetch tags
-        run: git fetch --tags --force
-
-      - name: Log in to GHCR
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-
-      - name: Set up Docker Buildx
-        uses: ./.github/actions/setup-buildx
-
-      - name: Build macOS binary via Docker
-        run: |
-          set -euo pipefail
-          docker buildx build \
-            --file deploy/docker/Dockerfile.cli-macos \
-            --build-arg OPENSHELL_CARGO_VERSION="${{ needs.compute-versions.outputs.cargo_version }}" \
-            --build-arg OPENSHELL_IMAGE_TAG=dev \
-            --build-arg CARGO_TARGET_CACHE_SCOPE="${{ github.sha }}" \
-            --target binary \
-            --output type=local,dest=out/ \
-            .
-
-      - name: Package binary
-        run: |
-          set -euo pipefail
-          mkdir -p artifacts
-          tar -czf artifacts/openshell-aarch64-apple-darwin.tar.gz \
-            -C out openshell
-          ls -lh artifacts/
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: cli-macos
-          path: artifacts/*.tar.gz
-          retention-days: 5
-
-  # ---------------------------------------------------------------------------
-  # Create / update the dev GitHub Release with CLI binaries and wheels
+  # Create / update the dev GitHub Release with CLI and gateway packages
   # ---------------------------------------------------------------------------
   release-dev:
     name: Release Dev
-    needs: [build-cli-linux, build-cli-macos, build-python-wheels]
-    runs-on: build-amd64
+    needs:
+      - compute-versions
+      - package-binaries
+      - conformance-integration
+      - continuity-integration
+      - feature-specific-integration
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      artifact-metadata: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download all CLI artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: cli-*
           path: release/
           merge-multiple: true
 
-      - name: Download wheel artifacts
-        uses: actions/download-artifact@v4
+      - name: Download gateway binary artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: python-wheels
+          pattern: gateway-binary-*
+          path: release/
+          merge-multiple: true
+
+      - name: Download supervisor binary artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: supervisor-binary-*
+          path: release/
+          merge-multiple: true
+
+      - name: Download sandbox binary artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: sandbox-binary-*
+          path: release/
+          merge-multiple: true
+
+      - name: Download prover binary artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: prover-binary-*
+          path: release/
+          merge-multiple: true
+
+      - name: Download prover checksums
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: prover-checksums
           path: release/
 
       - name: Generate checksums
         run: |
           set -euo pipefail
           cd release
-          sha256sum *.tar.gz *.whl > openshell-checksums-sha256.txt
+          sha256sum -- \
+            openshell-x86_64-unknown-linux-musl.tar.gz \
+            openshell-aarch64-unknown-linux-musl.tar.gz \
+            openshell-aarch64-apple-darwin.tar.gz > openshell-checksums-sha256.txt
           cat openshell-checksums-sha256.txt
+          sha256sum -- \
+            openshell-gateway-x86_64-unknown-linux-gnu.tar.gz \
+            openshell-gateway-aarch64-unknown-linux-gnu.tar.gz \
+            openshell-gateway-aarch64-apple-darwin.tar.gz > openshell-gateway-checksums-sha256.txt
+          cat openshell-gateway-checksums-sha256.txt
+          sha256sum -- \
+            openshell-sandbox-x86_64-unknown-linux-musl.tar.gz \
+            openshell-sandbox-aarch64-unknown-linux-musl.tar.gz > openshell-sandbox-checksums-sha256.txt
+          cat openshell-sandbox-checksums-sha256.txt
+          sha256sum -- \
+            openshell-supervisor-x86_64-unknown-linux-gnu.tar.gz \
+            openshell-supervisor-aarch64-unknown-linux-gnu.tar.gz > openshell-supervisor-checksums-sha256.txt
+          cat openshell-supervisor-checksums-sha256.txt
 
-      - name: Prune stale wheel assets from dev release
-        uses: actions/github-script@v7
-        env:
-          WHEEL_VERSION: ${{ needs.build-python-wheels.outputs.wheel_version }}
+      - name: Generate Homebrew formula
+        run: |
+          set -euo pipefail
+          python3 tasks/scripts/release.py generate-homebrew-formula \
+            --release-tag dev \
+            --release-dir release \
+            --output release/openshell.rb
+          cat release/openshell.rb
+
+      - name: Prune managed assets from dev release
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
-            const wheelVersion = process.env.WHEEL_VERSION;
-            const currentPrefix = `openshell-${wheelVersion}-`;
             const [owner, repo] = process.env.GITHUB_REPOSITORY.split('/');
-
-            core.info(`=== Wheel pruning diagnostics ===`);
-            core.info(`WHEEL_VERSION: ${wheelVersion}`);
-            core.info(`CURRENT_PREFIX: ${currentPrefix}`);
 
             // Fetch the dev release
             let release;
@@ -355,7 +359,7 @@ jobs:
               release = await github.rest.repos.getReleaseByTag({ owner, repo, tag: 'dev' });
             } catch (err) {
               if (err.status === 404) {
-                core.info('No existing dev release found; skipping wheel pruning.');
+                core.info('No existing dev release found; skipping managed asset pruning.');
                 return;
               }
               throw err;
@@ -367,20 +371,27 @@ jobs:
               core.info(`  ${String(a.id).padStart(12)}  ${a.name}`);
             }
 
-            // Delete stale wheels
-            let kept = 0, deleted = 0;
+            const managed = (name) => (
+              name.startsWith('openshell') &&
+              (
+                name.endsWith('.tar.gz') ||
+                name.endsWith('.txt') ||
+                name.endsWith('.whl')
+              )
+            );
+
+            let deleted = 0, skipped = 0;
             for (const asset of assets) {
-              if (!asset.name.endsWith('.whl')) continue;
-              if (asset.name.startsWith(currentPrefix)) {
-                core.info(`Keeping current wheel: ${asset.name}`);
-                kept++;
-              } else {
-                core.info(`Deleting stale wheel: ${asset.name} (id=${asset.id})`);
+              if (managed(asset.name)) {
+                core.info(`Deleting managed dev asset: ${asset.name} (id=${asset.id})`);
                 await github.rest.repos.deleteReleaseAsset({ owner, repo, asset_id: asset.id });
                 deleted++;
+              } else {
+                core.info(`Skipping unmanaged asset: ${asset.name}`);
+                skipped++;
               }
             }
-            core.info(`Summary: kept=${kept}, deleted=${deleted}`);
+            core.info(`Summary: deleted=${deleted}, skipped=${skipped}`);
 
       - name: Move dev tag
         run: |
@@ -390,7 +401,7 @@ jobs:
           git push --force origin dev
 
       - name: Create / update GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
         with:
           name: OpenShell Development Build
           prerelease: true
@@ -401,52 +412,104 @@ jobs:
 
             > **NOTE**: This is a development build, not a tagged release, and may be unstable.
 
-            ### Quick install
-
-            ```
-            curl -LsSf https://raw.githubusercontent.com/NVIDIA/OpenShell/main/install.sh | OPENSHELL_VERSION=dev sh
-            ```
+            For desktop development installs, see [ai-openshell/desktop](https://github.com/ai-openshell/desktop).
 
           files: |
             release/openshell-x86_64-unknown-linux-musl.tar.gz
             release/openshell-aarch64-unknown-linux-musl.tar.gz
             release/openshell-aarch64-apple-darwin.tar.gz
-            release/*.whl
+            release/openshell-gateway-x86_64-unknown-linux-gnu.tar.gz
+            release/openshell-gateway-aarch64-unknown-linux-gnu.tar.gz
+            release/openshell-gateway-aarch64-apple-darwin.tar.gz
+            release/openshell-sandbox-x86_64-unknown-linux-musl.tar.gz
+            release/openshell-sandbox-aarch64-unknown-linux-musl.tar.gz
+            release/openshell-supervisor-x86_64-unknown-linux-gnu.tar.gz
+            release/openshell-supervisor-aarch64-unknown-linux-gnu.tar.gz
+            release/openshell-prover-x86_64-unknown-linux-musl.tar.gz
+            release/openshell-prover-aarch64-unknown-linux-musl.tar.gz
+            release/openshell-prover-aarch64-apple-darwin.tar.gz
+            release/openshell.rb
             release/openshell-checksums-sha256.txt
+            release/openshell-gateway-checksums-sha256.txt
+            release/openshell-sandbox-checksums-sha256.txt
+            release/openshell-supervisor-checksums-sha256.txt
+            release/openshell-prover-checksums-sha256.txt
 
-  trigger-wheel-publish:
-    name: Trigger Wheel Publish
-    needs: [compute-versions, build-python-wheels, release-dev]
-    runs-on: [self-hosted, nv]
+  release-helm:
+    name: Release Helm Chart (OCI, dev)
+    needs: [release-dev, tag-ghcr-dev]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Only jobs in this environment can trade their OIDC token for the Quay robot.
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      pushed: ${{ steps.charts.outputs.pushed }}
     steps:
-      - name: Trigger GitLab CI
-        env:
-          GITLAB_CI_TRIGGER_TOKEN: ${{ secrets.GITLAB_CI_TRIGGER_TOKEN }}
-          GITLAB_CI_TRIGGER_URL: ${{ secrets.GITLAB_CI_TRIGGER_URL }}
-          RELEASE_VERSION: ${{ needs.compute-versions.outputs.python_version }}
-          WHEEL_FILENAMES: ${{ needs.build-python-wheels.outputs.wheel_filenames }}
-        run: |
-          set -euo pipefail
-          if [ -z "${WHEEL_FILENAMES}" ]; then
-            echo "No wheel filenames provided by build job" >&2
-            exit 1
-          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-          response=$(curl -X POST \
-            --fail \
-            --silent \
-            --show-error \
-            -F "token=${GITLAB_CI_TRIGGER_TOKEN}" \
-            -F "ref=main" \
-            -F "variables[PIPELINE_ACTION]=publish_wheels" \
-            -F "variables[GITHUB_REPOSITORY]=${GITHUB_REPOSITORY}" \
-            -F "variables[COMMIT_SHA]=${GITHUB_SHA}" \
-            -F "variables[RELEASE_TAG]=dev" \
-            -F "variables[RELEASE_VERSION]=${RELEASE_VERSION}" \
-            -F "variables[RELEASE_KIND]=dev" \
-            -F "variables[WHEEL_FILENAMES]=${WHEEL_FILENAMES}" \
-            "${GITLAB_CI_TRIGGER_URL}")
-          pipeline_id=$(printf '%s' "$response" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-          pipeline_status=$(printf '%s' "$response" | sed -n 's/.*"status":"\([^"]*\)".*/\1/p')
-          echo "Triggered GitLab pipeline ${pipeline_id:-unknown} with status=${pipeline_status:-unknown}"
+      - uses: ./.github/actions/release-helm-oci
+        id: charts
+        with:
+          chart-version: 0.0.0-dev
+          app-version: dev
+          release-kind: dev
+          pin-sha: ${{ github.sha }}
+
+  sign-oci-artifacts:
+    name: Sign OCI Artifacts
+    needs: [tag-ghcr-dev, release-helm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Only jobs in this environment can trade their OIDC token for the Quay robot.
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download image archives
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: image-*
+          path: artifacts/
+          merge-multiple: true
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Log in to Quay
+        uses: ai-openshell/workflows/quay-login@96e33d5551ba4e706203648eb90710c48466e543 # main
+        with:
+          robot: ai-openshell+openshell_release
+          clients: docker
+
+      - name: Sign and verify published artifacts
+        env:
+          RELEASE_CHANNEL: dev
+          IMAGE_TAG: ${{ github.sha }}
+          CHART_VERSIONS: 0.0.0-dev 0.0.0-dev.${{ github.sha }}
+          PUSHED_CHARTS: ${{ needs.release-helm.outputs.pushed }}
+        run: tasks/scripts/sign-oci-artifacts.sh
+
+  publish-fern-docs:
+    name: Sync and Publish Fern Docs
+    needs: [compute-versions, release-dev, release-helm]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/sync-docs.yml
+    with:
+      operation: sync
+      channel: dev
+      source_ref: ${{ github.sha }}
+      release_version: ${{ needs.compute-versions.outputs.docs_version }}
+      display_name: Dev
+      publish: true
+    secrets:
+      FERN_TOKEN: ${{ secrets.FERN_TOKEN }}

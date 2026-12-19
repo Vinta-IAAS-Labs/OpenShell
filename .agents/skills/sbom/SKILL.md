@@ -1,6 +1,8 @@
 ---
 name: sbom
 description: Generate and manage Software Bill of Materials (SBOMs) for the OpenShell project. Covers SBOM generation with Syft, license resolution via public registries, and CSV export for compliance review. Trigger keywords - SBOM, sbom, bill of materials, license audit, license resolution, generate sbom, sbom csv, dependency license, supply chain, license scan.
+metadata:
+  internal: true
 ---
 
 # SBOM Generation and License Resolution
@@ -9,14 +11,62 @@ Generate CycloneDX SBOMs, resolve missing licenses, and export to CSV for compli
 
 ## Overview
 
-The OpenShell SBOM tooling produces CycloneDX JSON SBOMs using Syft, resolves missing or hash-based licenses by querying public registries (crates.io, npm, PyPI), and exports the results to CSV for stakeholder review.
+The OpenShell SBOM tooling produces source-tree CycloneDX JSON SBOMs using Syft, resolves missing or hash-based licenses by querying public registries (crates.io, npm, PyPI), and exports the results to CSV for stakeholder review.
 
 SBOMs are **release artifacts only** -- they are generated on demand and not committed to the repository. Output lands in `deploy/sbom/output/` (gitignored).
+
+Pushed gateway, sandbox, supervisor, and Envoy service router images carry an SPDX SBOM and minimal SLSA provenance as OCI attestations. Branch E2E, Release Dev, Release, and Pre-release image binaries embed cargo-auditable metadata, so their image SBOMs include linked Rust crates. The Envoy service router
+embeds that inventory in its dynamic module rather than the upstream Envoy executable.
+
+Stable Release builds retain images and attestations in OCI archive artifacts.
+Publication copies every platform and attestation to GHCR with preserved digests,
+then runs the SBOM verification before updating `latest`.
 
 ## Prerequisites
 
 - `mise install` has been run (installs Syft and other tools)
 - The repository is checked out at the root
+
+## Inspecting an Image SBOM
+
+BuildKit uses its default Syft scanner and attaches one SPDX document per platform. Read one without pulling the image:
+
+```bash
+docker buildx imagetools inspect quay.io/ai-openshell/gateway:latest \
+  --format '{{ json (index .SBOM "linux/amd64").SPDX }}'
+```
+
+Validate the final attestation, requiring a Cargo package for an auditable image:
+
+```bash
+tasks/scripts/verify-image-sbom.sh quay.io/ai-openshell/gateway:latest --require-cargo
+```
+
+## Inspecting an Auditable Image Binary
+
+Opt into auditable metadata when staging a local image binary:
+
+```bash
+OPENSHELL_AUDITABLE=1 PREBUILT_ARCH=amd64 \
+  tasks/scripts/stage-prebuilt-binaries.sh gateway
+```
+
+Scan the staged binary rather than the source tree:
+
+```bash
+mise x -- syft \
+  "file:deploy/docker/.build/prebuilt-binaries/amd64/openshell-gateway" \
+  -o cyclonedx-json
+```
+
+This output is limited to packages Syft discovers from that binary. Use
+`mise run sbom` for the broader source-tree license-compliance inventory.
+
+Experimental gateway images also carry the cvc5 solver, which
+`tasks/scripts/build-cvc5.sh` builds from source: cvc5 (BSD) with CaDiCaL
+(MIT) and SymFPU (BSD) compiled in, and GMP (LGPL-3.0) linked dynamically.
+Syft does not discover these components, so account for them by hand; their
+license texts are in `/usr/share/doc/cvc5` in the image.
 
 ## Workflow 1: Full SBOM Generation (One Command)
 

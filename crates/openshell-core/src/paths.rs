@@ -1,21 +1,36 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Centralized XDG config directory resolution and permission helpers.
+//! Path utilities: XDG config directory resolution, permission helpers, and
+//! lexical path normalization.
 //!
 //! All `OpenShell` crates should use [`xdg_config_dir`] from this module instead
 //! of reimplementing the XDG lookup. The permission helpers ensure that
 //! sensitive files (private keys, tokens) and the directories containing them
-//! are created with restrictive modes.
+//! are created with restrictive modes. [`normalize_path`] performs purely
+//! lexical normalization (no filesystem access, no symlink resolution).
 
 use miette::{IntoDiagnostic, Result, WrapErr};
 use std::path::{Path, PathBuf};
 
+/// Treat an empty XDG base-directory value as unset.
+///
+/// The XDG base directory specification says an empty value must be handled
+/// like an unset one. Joining onto an empty base would otherwise produce a
+/// relative path that depends on the current working directory.
+fn non_empty_xdg_base(value: Option<String>) -> Option<PathBuf> {
+    value.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
 /// Resolve the XDG config base directory.
 ///
-/// Returns `$XDG_CONFIG_HOME` if set, otherwise `$HOME/.config`.
+/// Returns `$XDG_CONFIG_HOME` if set and non-empty, otherwise `$HOME/.config`.
 pub fn xdg_config_dir() -> Result<PathBuf> {
-    if let Ok(path) = std::env::var("XDG_CONFIG_HOME") {
+    if let Some(path) = non_empty_xdg_base(std::env::var("XDG_CONFIG_HOME").ok()) {
+        return Ok(path);
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(path) = std::env::var("APPDATA") {
         return Ok(PathBuf::from(path));
     }
     let home = std::env::var("HOME")
@@ -27,6 +42,63 @@ pub fn xdg_config_dir() -> Result<PathBuf> {
 /// The top-level `OpenShell` config directory: `$XDG_CONFIG_HOME/openshell/`.
 pub fn openshell_config_dir() -> Result<PathBuf> {
     Ok(xdg_config_dir()?.join("openshell"))
+}
+
+/// Resolve the XDG state base directory.
+///
+/// Returns `$XDG_STATE_HOME` if set, otherwise `$HOME/.local/state`.
+pub fn xdg_state_dir() -> Result<PathBuf> {
+    if let Ok(path) = std::env::var("XDG_STATE_HOME") {
+        return Ok(PathBuf::from(path));
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(path) = std::env::var("LOCALAPPDATA") {
+        return Ok(PathBuf::from(path));
+    }
+    let home = std::env::var("HOME")
+        .into_diagnostic()
+        .wrap_err("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".local").join("state"))
+}
+
+/// The top-level `OpenShell` state directory: `$XDG_STATE_HOME/openshell/`.
+pub fn openshell_state_dir() -> Result<PathBuf> {
+    Ok(xdg_state_dir()?.join("openshell"))
+}
+
+/// Platform default for gateway audit files. Sink configuration and writing
+/// remain portable; only the directory convention depends on the host.
+pub fn gateway_audit_log_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(directory) = std::env::var_os("ProgramData") {
+            return PathBuf::from(directory).join("OpenShell").join("logs");
+        }
+        std::env::temp_dir().join("openshell").join("logs")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        openshell_state_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("openshell"))
+            .join("logs")
+    }
+}
+
+/// Resolve the XDG data base directory.
+///
+/// Returns `$XDG_DATA_HOME` if set, otherwise `$HOME/.local/share`.
+pub fn xdg_data_dir() -> Result<PathBuf> {
+    if let Ok(path) = std::env::var("XDG_DATA_HOME") {
+        return Ok(PathBuf::from(path));
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(path) = std::env::var("LOCALAPPDATA") {
+        return Ok(PathBuf::from(path));
+    }
+    let home = std::env::var("HOME")
+        .into_diagnostic()
+        .wrap_err("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".local").join("share"))
 }
 
 /// Create a directory (and parents) with owner-only permissions (`0o700`) on
@@ -92,14 +164,30 @@ pub fn ensure_parent_dir_restricted(path: &Path) -> Result<()> {
 #[cfg(unix)]
 pub fn is_file_permissions_too_open(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .map(|m| m.permissions().mode() & 0o077 != 0)
-        .unwrap_or(false)
+    std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0)
 }
+
+/// Whether `path` is absolute under POSIX rules, whatever the host platform.
+pub fn is_posix_absolute(path: &Path) -> bool {
+    path.to_str().is_some_and(|path| path.starts_with('/'))
+}
+
+/// Compatibility re-export; authored policy path normalization is owned by
+/// `openshell-policy-schema`.
+pub use openshell_policy_schema::normalize_path;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_posix_absolute_ignores_host_path_syntax() {
+        assert!(is_posix_absolute(Path::new("/run/backend.sock")));
+        assert!(is_posix_absolute(Path::new("/")));
+        for path in ["", "relative", "./run", r"\run", r"C:\run", "C:/run"] {
+            assert!(!is_posix_absolute(Path::new(path)), "{path}");
+        }
+    }
 
     #[test]
     fn xdg_config_dir_respects_env() {
@@ -111,8 +199,35 @@ mod tests {
     }
 
     #[test]
+    fn non_empty_xdg_base_treats_empty_as_unset() {
+        assert_eq!(non_empty_xdg_base(None), None);
+        assert_eq!(non_empty_xdg_base(Some(String::new())), None);
+        assert_eq!(
+            non_empty_xdg_base(Some("/tmp/xdg".to_string())),
+            Some(PathBuf::from("/tmp/xdg"))
+        );
+    }
+
+    #[test]
+    fn non_empty_xdg_base_keeps_spaces() {
+        assert_eq!(
+            non_empty_xdg_base(Some("/tmp/xdg config".to_string())),
+            Some(PathBuf::from("/tmp/xdg config"))
+        );
+    }
+
+    #[test]
     fn openshell_config_dir_appends_openshell() {
         let dir = openshell_config_dir().unwrap();
+        assert!(
+            dir.ends_with("openshell"),
+            "expected path ending with 'openshell', got: {dir:?}"
+        );
+    }
+
+    #[test]
+    fn openshell_state_dir_appends_openshell() {
+        let dir = openshell_state_dir().unwrap();
         assert!(
             dir.ends_with("openshell"),
             "expected path ending with 'openshell', got: {dir:?}"
@@ -162,5 +277,18 @@ mod tests {
         std::fs::write(&file, "data").unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(!is_file_permissions_too_open(&file));
+    }
+
+    #[test]
+    fn normalize_path_collapses_separators() {
+        assert_eq!(normalize_path("/usr//lib"), "/usr/lib");
+        assert_eq!(normalize_path("/usr/./lib"), "/usr/lib");
+        assert_eq!(normalize_path("/tmp/"), "/tmp");
+    }
+
+    #[test]
+    fn normalize_path_preserves_parent_dir() {
+        // normalize_path preserves ".." — validation catches it separately
+        assert_eq!(normalize_path("/usr/../etc"), "/usr/../etc");
     }
 }

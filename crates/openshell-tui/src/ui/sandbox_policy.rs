@@ -11,19 +11,22 @@ use crate::app::App;
 /// Draw the scrollable policy viewer pane (bottom ~80% of the sandbox screen).
 ///
 /// Always focused when visible (the metadata pane above is non-interactive).
-pub fn draw(frame: &mut Frame<'_>, app: &App, area: Rect) {
+/// Stores the inner viewport height on `app.policy_viewport_height` for
+/// PageUp/PageDown key handling.
+pub fn draw(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let inner_height = area.height.saturating_sub(2) as usize;
+    app.policy_viewport_height = inner_height;
+
     let t = &app.theme;
     let version = app.sandbox_policy.as_ref().map_or(0, |p| p.version);
 
-    let title = format!(" Policy (v{version}) ");
-
-    // Calculate inner dimensions (borders + padding).
-    let inner_height = area.height.saturating_sub(2) as usize;
+    let tab_title = super::sandbox_settings::draw_policy_tab_title(app);
+    let version_hint = format!(" (v{version}) ");
 
     if app.policy_lines.is_empty() {
         let lines = vec![Line::from(Span::styled("Loading...", t.muted))];
         let block = Block::default()
-            .title(Span::styled(title, t.heading))
+            .title(tab_title)
             .borders(Borders::ALL)
             .border_style(t.border_focused)
             .padding(Padding::horizontal(1));
@@ -47,8 +50,14 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let scroll_info = format!(" [{pos}/{total}] ");
 
     let block = Block::default()
-        .title(Span::styled(title, t.heading))
-        .title_bottom(Line::from(Span::styled(scroll_info, t.muted)).right_aligned())
+        .title(tab_title)
+        .title_bottom(
+            Line::from(vec![
+                Span::styled(version_hint, t.muted),
+                Span::styled(scroll_info, t.muted),
+            ])
+            .right_aligned(),
+        )
         .borders(Borders::ALL)
         .border_style(t.border_focused)
         .padding(Padding::horizontal(1));

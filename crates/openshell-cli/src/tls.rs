@@ -2,27 +2,47 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use miette::{IntoDiagnostic, Result, WrapErr};
-use openshell_core::proto::inference_client::InferenceClient;
-use openshell_core::proto::open_shell_client::OpenShellClient;
+pub use openshell_core::replica_routing::{
+    owner_replica, retry_unrouted, routed_to, with_owner_hint,
+};
+use openshell_otel::EnvTraceContextInterceptor;
+use openshell_sdk::{AuthConfig, ClientConfig, ClientIdentity, OpenShellClient};
 use rustls::{
     RootCertStore,
-    pki_types::{CertificateDer, PrivateKeyDer},
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
 };
-use std::collections::HashMap;
 use std::io::Cursor;
-use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::OnceLock;
-use std::time::Duration;
-use tokio::sync::Mutex;
-use tonic::service::interceptor::InterceptedService;
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
-use tracing::debug;
+use tonic::transport::Channel;
 
 /// Concrete gRPC client type used by all commands.
-pub type GrpcClient = OpenShellClient<InterceptedService<Channel, EdgeAuthInterceptor>>;
-/// Concrete inference client type.
-pub type GrpcInferenceClient = InferenceClient<InterceptedService<Channel, EdgeAuthInterceptor>>;
+pub type GrpcClient = openshell_sdk::raw::GrpcClient<
+    tonic::service::interceptor::InterceptedService<Channel, GatewayInterceptor>,
+>;
+
+/// Interceptor stack applied to gateway requests from clients built by
+/// [`grpc_client`].
+///
+/// Runs authentication header injection first, then passive W3C trace-context
+/// forwarding so a CI pipeline's `TRACEPARENT` extends into the gateway's
+/// spans. tonic allows a single interceptor per channel, so the two concerns
+/// are composed here.
+#[derive(Clone)]
+pub struct GatewayInterceptor {
+    auth: openshell_sdk::EdgeAuthInterceptor,
+    trace: EnvTraceContextInterceptor,
+}
+
+impl tonic::service::Interceptor for GatewayInterceptor {
+    fn call(
+        &mut self,
+        request: tonic::Request<()>,
+    ) -> std::result::Result<tonic::Request<()>, tonic::Status> {
+        let request = self.auth.call(request)?;
+        self.trace.call(request)
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct TlsOptions {
@@ -34,6 +54,11 @@ pub struct TlsOptions {
     /// Edge auth bearer token — when set, disables mTLS client certs and
     /// injects authentication headers on every gRPC request instead.
     pub edge_token: Option<String>,
+    /// OIDC bearer token — when set, injects `authorization: Bearer <token>`
+    /// on every gRPC request. Takes precedence over `edge_token`.
+    pub oidc_token: Option<String>,
+    /// Skip TLS certificate verification for gateway connections.
+    pub gateway_insecure: bool,
 }
 
 impl TlsOptions {
@@ -44,6 +69,8 @@ impl TlsOptions {
             key,
             gateway_name: None,
             edge_token: None,
+            oidc_token: None,
+            gateway_insecure: false,
         }
     }
 
@@ -90,9 +117,9 @@ impl TlsOptions {
         }
     }
 
-    /// Returns `true` when using edge token auth (no mTLS client certs).
+    /// Returns `true` when using bearer token auth.
     pub fn is_bearer_auth(&self) -> bool {
-        self.edge_token.is_some()
+        self.edge_token.is_some() || self.oidc_token.is_some()
     }
 }
 
@@ -184,7 +211,9 @@ pub fn require_tls_materials(server: &str, tls: &TlsOptions) -> Result<TlsMateri
 
 fn load_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>> {
     let mut cursor = Cursor::new(pem);
-    let key = rustls_pemfile::private_key(&mut cursor)
+    let key = PrivateKeyDer::pem_reader_iter(&mut cursor)
+        .next()
+        .transpose()
         .into_diagnostic()?
         .ok_or_else(|| miette::miette!("no private key found in TLS key PEM"))?;
     Ok(key)
@@ -193,7 +222,7 @@ fn load_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>> {
 pub fn build_rustls_config(materials: &TlsMaterials) -> Result<rustls::ClientConfig> {
     let mut roots = RootCertStore::empty();
     let mut ca_cursor = Cursor::new(&materials.ca);
-    let ca_certs = rustls_pemfile::certs(&mut ca_cursor)
+    let ca_certs = CertificateDer::pem_reader_iter(&mut ca_cursor)
         .collect::<Result<Vec<CertificateDer<'static>>, _>>()
         .into_diagnostic()?;
     for cert in ca_certs {
@@ -201,158 +230,261 @@ pub fn build_rustls_config(materials: &TlsMaterials) -> Result<rustls::ClientCon
     }
 
     let mut cert_cursor = Cursor::new(&materials.cert);
-    let cert_chain = rustls_pemfile::certs(&mut cert_cursor)
+    let cert_chain = CertificateDer::pem_reader_iter(&mut cert_cursor)
         .collect::<Result<Vec<CertificateDer<'static>>, _>>()
         .into_diagnostic()?;
     let key = load_private_key(&materials.key)?;
 
-    rustls::ClientConfig::builder()
+    openshell_crypto::tls::try_client_builder()
+        .into_diagnostic()
+        .wrap_err("configure gateway TLS client")?
         .with_root_certificates(roots)
         .with_client_auth_cert(cert_chain, key)
         .into_diagnostic()
 }
 
-pub fn build_tonic_tls_config(materials: &TlsMaterials) -> ClientTlsConfig {
-    let ca_cert = Certificate::from_pem(materials.ca.clone());
-    let identity = Identity::from_pem(materials.cert.clone(), materials.key.clone());
-    ClientTlsConfig::new()
-        .ca_certificate(ca_cert)
-        .identity(identity)
-}
+#[derive(Debug)]
+struct InsecureServerCertVerifier;
 
-/// Tunnel proxy addresses keyed by upstream endpoint + token.
-///
-/// Each distinct edge-authenticated gateway gets its own local proxy instead of
-/// reusing the first gateway touched in the current process.
-static EDGE_TUNNEL_ADDRS: OnceLock<Mutex<HashMap<(String, String), SocketAddr>>> = OnceLock::new();
-
-async fn edge_tunnel_addr(server: &str, token: &str) -> Result<SocketAddr> {
-    let key = (server.to_string(), token.to_string());
-    let registry = EDGE_TUNNEL_ADDRS.get_or_init(|| Mutex::new(HashMap::new()));
-
-    {
-        let addrs = registry.lock().await;
-        if let Some(addr) = addrs.get(&key).copied() {
-            return Ok(addr);
-        }
+impl ServerCertVerifier for InsecureServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
     }
 
-    let proxy = crate::edge_tunnel::start_tunnel_proxy(server, token).await?;
-    debug!(
-        local_addr = %proxy.local_addr,
-        server,
-        "edge tunnel proxy started, routing gRPC through local proxy"
-    );
-
-    let mut addrs = registry.lock().await;
-    Ok(*addrs.entry(key).or_insert(proxy.local_addr))
-}
-
-pub async fn build_channel(server: &str, tls: &TlsOptions) -> Result<Channel> {
-    // When edge bearer auth is active and the server is HTTPS,
-    // route traffic through a local WebSocket tunnel proxy instead.
-    if tls.is_bearer_auth() && server.starts_with("https://") {
-        let token = tls
-            .edge_token
-            .as_deref()
-            .ok_or_else(|| miette::miette!("edge token required for tunnel"))?;
-        let local_addr = edge_tunnel_addr(server, token).await?;
-
-        // Connect to the local tunnel proxy over plaintext HTTP/2.
-        let local_url = format!("http://{local_addr}");
-        let endpoint = Endpoint::from_shared(local_url)
-            .into_diagnostic()?
-            .connect_timeout(Duration::from_secs(10))
-            .http2_keep_alive_interval(Duration::from_secs(10))
-            .keep_alive_while_idle(true);
-        return endpoint.connect().await.into_diagnostic();
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
     }
 
-    let mut endpoint = Endpoint::from_shared(server.to_string())
-        .into_diagnostic()?
-        .connect_timeout(Duration::from_secs(10))
-        .http2_keep_alive_interval(Duration::from_secs(10))
-        .keep_alive_while_idle(true);
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
 
-    let tls_config = if tls.is_bearer_auth() {
-        // Bearer mode without HTTPS (e.g. http:// direct) — no tunnel needed,
-        // but also no TLS config to set. This branch shouldn't normally happen
-        // (edge endpoints are always HTTPS) but handle gracefully.
-        return endpoint.connect().await.into_diagnostic();
-    } else {
-        // Standard mTLS: private CA + client cert.
-        let materials = require_tls_materials(server, tls)?;
-        build_tonic_tls_config(&materials)
-    };
-    endpoint = endpoint.tls_config(tls_config).into_diagnostic()?;
-    endpoint.connect().await.into_diagnostic()
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        openshell_crypto::tls::configuration_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
-/// Build a gRPC [`OpenShellClient`].
-///
-/// When `tls.edge_token` is set, the returned client is wrapped with an
-/// interceptor that injects authentication headers on every request.
-/// Otherwise, standard mTLS is used (interceptor is a no-op).
-pub async fn grpc_client(server: &str, tls: &TlsOptions) -> Result<GrpcClient> {
-    let channel = build_channel(server, tls).await?;
-    let interceptor = EdgeAuthInterceptor::maybe_from(tls)?;
-    Ok(OpenShellClient::with_interceptor(channel, interceptor))
+pub fn build_insecure_rustls_config() -> Result<rustls::ClientConfig> {
+    let config = openshell_crypto::tls::try_client_builder()
+        .into_diagnostic()
+        .wrap_err("configure gateway TLS client")?
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(InsecureServerCertVerifier))
+        .with_no_client_auth();
+    Ok(config)
 }
 
-/// Interceptor that injects edge authentication headers into every outgoing
-/// gRPC request. When no token is set, acts as a no-op.
-///
-/// Currently sends Cloudflare Access headers for compatibility:
-/// - `Cf-Access-Jwt-Assertion` header
-/// - `CF_Authorization` cookie
-#[derive(Clone)]
-pub struct EdgeAuthInterceptor {
-    header_value: Option<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>,
-    cookie_value: Option<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>,
-}
+fn sdk_client_config(server: &str, tls: &TlsOptions) -> Result<ClientConfig> {
+    let mut config = ClientConfig::new(server);
+    config.insecure_skip_verify = tls.gateway_insecure;
+    let uses_edge_tunnel = tls.oidc_token.is_none() && tls.edge_token.is_some();
+    config.auth = tls
+        .oidc_token
+        .as_deref()
+        .map(AuthConfig::oidc)
+        .or_else(|| tls.edge_token.clone().map(AuthConfig::EdgeJwt));
 
-impl EdgeAuthInterceptor {
-    /// Create an interceptor from [`TlsOptions`].  Returns a no-op interceptor
-    /// when no edge token is configured.
-    pub fn maybe_from(tls: &TlsOptions) -> Result<Self> {
-        let (header_value, cookie_value) = match tls.edge_token.as_deref() {
-            Some(t) => {
-                let hv: tonic::metadata::MetadataValue<tonic::metadata::Ascii> = t
-                    .parse()
-                    .map_err(|_| miette::miette!("invalid edge token value"))?;
-                let cv: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
-                    format!("CF_Authorization={t}")
-                        .parse()
-                        .map_err(|_| miette::miette!("invalid edge token value for cookie"))?;
-                (Some(hv), Some(cv))
+    // Plaintext, the edge tunnel, and insecure TLS do not consume certificate
+    // material. For verified HTTPS, preserve the CLI's existing behavior:
+    // mTLS is required without bearer auth and optional with OIDC.
+    if server.starts_with("https://") && !tls.gateway_insecure && !uses_edge_tunnel {
+        if tls.oidc_token.is_some() {
+            if let Ok(materials) = require_tls_materials(server, tls) {
+                config.ca_cert = Some(materials.ca);
+                config.client_identity = Some(ClientIdentity::new(materials.cert, materials.key));
+            } else {
+                let resolved = tls.with_default_paths(server);
+                config.ca_cert = resolved
+                    .ca
+                    .as_ref()
+                    .and_then(|ca_path| std::fs::read(ca_path).ok());
             }
-            None => (None, None),
+        } else {
+            let materials = require_tls_materials(server, tls)?;
+            config.ca_cert = Some(materials.ca);
+            config.client_identity = Some(ClientIdentity::new(materials.cert, materials.key));
+        }
+    }
+
+    Ok(config)
+}
+
+/// Build a gateway channel through `openshell-sdk` while retaining the CLI's
+/// filesystem-aware certificate discovery.
+pub async fn build_channel(server: &str, tls: &TlsOptions) -> Result<Channel> {
+    let config = sdk_client_config(server, tls)?;
+    openshell_sdk::transport::build_channel(&config)
+        .await
+        .into_diagnostic()
+}
+
+/// Build the SDK client itself.
+///
+/// With `refresh`, an OIDC login is refreshed for as long as the client
+/// lives, not only when the command starts. `expires_at` is when the login
+/// in `tls` expires (Unix seconds), when known, so the client refreshes it
+/// before it expires and not only after a request is refused.
+pub async fn sdk_client(
+    server: &str,
+    tls: &TlsOptions,
+    refresh: Option<std::sync::Arc<dyn openshell_sdk::Refresh>>,
+    expires_at: Option<u64>,
+) -> Result<OpenShellClient> {
+    let mut config = sdk_client_config(server, tls)?;
+    if let (
+        Some(refresher),
+        Some(AuthConfig::Oidc {
+            refresh,
+            expires_at: token_expires_at,
+            ..
+        }),
+    ) = (refresh, &mut config.auth)
+    {
+        *refresh = Some(refresher);
+        *token_expires_at = expires_at;
+    }
+    Box::pin(OpenShellClient::connect(config))
+        .await
+        .into_diagnostic()
+}
+
+/// Build the SDK client and return its raw gRPC escape hatch.
+///
+/// The returned client carries a [`GatewayInterceptor`] that injects
+/// authentication headers (when a token is set) and passively forwards the
+/// `TRACEPARENT`/`TRACESTATE` trace context from the environment on every
+/// request. With no token and no trace context, the interceptor is a no-op.
+pub async fn grpc_client(server: &str, tls: &TlsOptions) -> Result<GrpcClient> {
+    let config = sdk_client_config(server, tls)?;
+    // Keep the SDK's transport state machine out of every command future.
+    // Most CLI commands compose this helper into larger async operations.
+    let client = Box::pin(OpenShellClient::connect(config))
+        .await
+        .into_diagnostic()?;
+    // tonic allows a single interceptor per channel: compose the SDK's auth
+    // interceptor (sharing its live bearer slot) with the CLI's passive
+    // trace-context forwarding.
+    let interceptor = GatewayInterceptor {
+        auth: client.auth_interceptor(),
+        trace: EnvTraceContextInterceptor::from_env(),
+    };
+    Ok(openshell_sdk::raw::GrpcClient::with_interceptor(
+        client.channel(),
+        interceptor,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GatewayInterceptor, TlsOptions, sdk_client_config};
+    use crate::TEST_ENV_LOCK;
+    use openshell_otel::EnvTraceContextInterceptor;
+    use openshell_sdk::{AuthConfig, EdgeAuthInterceptor};
+    use std::io::Write;
+    use tonic::service::Interceptor as _;
+
+    #[test]
+    fn gateway_interceptor_composes_auth_and_trace_forwarding() {
+        let _guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        temp_env::with_vars(
+            [
+                ("TRACEPARENT", Some(traceparent)),
+                ("TRACESTATE", Some("vendor=value")),
+            ],
+            || {
+                let mut interceptor = GatewayInterceptor {
+                    auth: EdgeAuthInterceptor::new(Some("test-token"), None).unwrap(),
+                    trace: EnvTraceContextInterceptor::from_env(),
+                };
+
+                let request = interceptor.call(tonic::Request::new(())).unwrap();
+
+                assert_eq!(
+                    request
+                        .metadata()
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok()),
+                    Some("Bearer test-token")
+                );
+                assert_eq!(
+                    request
+                        .metadata()
+                        .get("traceparent")
+                        .and_then(|value| value.to_str().ok()),
+                    Some(traceparent)
+                );
+                assert_eq!(
+                    request
+                        .metadata()
+                        .get("tracestate")
+                        .and_then(|value| value.to_str().ok()),
+                    Some("vendor=value")
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn sdk_config_carries_cli_mtls_materials() {
+        let mut ca = tempfile::NamedTempFile::new().unwrap();
+        let mut cert = tempfile::NamedTempFile::new().unwrap();
+        let mut key = tempfile::NamedTempFile::new().unwrap();
+        ca.write_all(b"ca pem").unwrap();
+        cert.write_all(b"cert pem").unwrap();
+        key.write_all(b"key pem").unwrap();
+
+        let tls = TlsOptions::new(
+            Some(ca.path().to_path_buf()),
+            Some(cert.path().to_path_buf()),
+            Some(key.path().to_path_buf()),
+        );
+        let config = sdk_client_config("https://gateway.example", &tls).unwrap();
+
+        assert_eq!(config.ca_cert.as_deref(), Some(b"ca pem".as_slice()));
+        let identity = config.client_identity.unwrap();
+        assert_eq!(identity.certificate, b"cert pem");
+        assert_eq!(identity.private_key, b"key pem");
+    }
+
+    #[test]
+    fn sdk_config_maps_oidc_without_requiring_mtls() {
+        let tls = TlsOptions {
+            oidc_token: Some("access-token".to_string()),
+            ..Default::default()
         };
-        Ok(Self {
-            header_value,
-            cookie_value,
-        })
-    }
-}
 
-impl tonic::service::Interceptor for EdgeAuthInterceptor {
-    fn call(
-        &mut self,
-        mut req: tonic::Request<()>,
-    ) -> std::result::Result<tonic::Request<()>, tonic::Status> {
-        if let Some(ref val) = self.header_value {
-            req.metadata_mut()
-                .insert("cf-access-jwt-assertion", val.clone());
-        }
-        if let Some(ref val) = self.cookie_value {
-            req.metadata_mut().insert("cookie", val.clone());
-        }
-        Ok(req)
-    }
-}
+        let config = sdk_client_config("https://gateway.example", &tls).unwrap();
 
-pub async fn grpc_inference_client(server: &str, tls: &TlsOptions) -> Result<GrpcInferenceClient> {
-    let channel = build_channel(server, tls).await?;
-    let interceptor = EdgeAuthInterceptor::maybe_from(tls)?;
-    Ok(InferenceClient::with_interceptor(channel, interceptor))
+        assert!(matches!(config.auth, Some(AuthConfig::Oidc { .. })));
+        assert!(config.client_identity.is_none());
+    }
+
+    #[test]
+    fn sdk_config_ignores_certificates_for_plaintext() {
+        let config = sdk_client_config("http://127.0.0.1:8080", &TlsOptions::default()).unwrap();
+        assert!(config.ca_cert.is_none());
+        assert!(config.client_identity.is_none());
+    }
 }

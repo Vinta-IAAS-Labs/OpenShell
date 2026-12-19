@@ -7,21 +7,24 @@
 
 FROM python:3.13-slim
 
-# System tools useful for sandbox networking and debugging.
-# iproute2: required for network namespace management (ip netns, veth pairs)
-# iptables: optional, enables bypass detection (LOG + REJECT for direct connections)
+# curl is only for debugging. OpenShell needs no networking tools in the image.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        curl iproute2 iptables \
+        curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Create the sandbox user (uid/gid 1000) for non-root execution.
-RUN groupadd -g 1000 sandbox && \
-    useradd -m -u 1000 -g sandbox sandbox
+RUN groupadd --gid 1500 app \
+    && useradd --uid 1500 --gid app --create-home app
 
+RUN install -d -o app -g app /sandbox
 WORKDIR /sandbox
-COPY app.py .
+COPY --chown=app:app app.py .
 
 EXPOSE 8080
+
+# Docker and Podman use this non-root identity when policy omits either process
+# identity field. OpenShell starts the supervisor as root and drops only agent
+# children to this account.
+USER app
 
 # NOTE: The sandbox supervisor replaces CMD at runtime.  Pass the start
 # command explicitly:  openshell sandbox create ... -- python /sandbox/app.py

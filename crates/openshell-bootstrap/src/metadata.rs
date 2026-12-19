@@ -1,15 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::RemoteOptions;
-use crate::paths::{active_gateway_path, gateways_dir, last_sandbox_path};
+use crate::paths::{
+    last_sandbox_path, system_active_gateway_path, system_gateway_dir, system_gateways_dir,
+    user_active_gateway_path, user_gateway_dir, user_gateways_dir, validated_gateway_name,
+};
 use miette::{IntoDiagnostic, Result, WrapErr};
 use openshell_core::paths::ensure_parent_dir_restricted;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-/// Gateway metadata stored alongside deployment info.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Gateway metadata stored for CLI endpoint resolution and authentication.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GatewayMetadata {
     /// The gateway name.
     pub name: String,
@@ -26,7 +28,8 @@ pub struct GatewayMetadata {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub resolved_host: Option<String>,
 
-    /// Auth mode: `None` or `"mtls"` = mTLS (default), `"cloudflare_jwt"` = CF JWT.
+    /// Auth mode: `None` or `"mtls"` = mTLS, `"plaintext"` = direct HTTP,
+    /// `"cloudflare_jwt"` = CF JWT.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_mode: Option<String>,
 
@@ -45,101 +48,87 @@ pub struct GatewayMetadata {
         alias = "cf_auth_url"
     )]
     pub edge_auth_url: Option<String>,
+
+    /// OIDC issuer URL (set when `auth_mode == "oidc"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc_issuer: Option<String>,
+
+    /// OIDC client ID for the CLI login flow (set when `auth_mode == "oidc"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc_client_id: Option<String>,
+
+    /// OIDC audience for the resource server (API). When different from
+    /// `client_id`, the CLI requests this audience in the token exchange.
+    /// When `None`, defaults to the `client_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc_audience: Option<String>,
+
+    /// Space-separated `OAuth2` scopes to request during OIDC login.
+    /// When set, tokens will include these scopes for fine-grained access control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc_scopes: Option<String>,
+
+    /// Local VM driver state directory for standalone VM gateways.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_driver_state_dir: Option<PathBuf>,
 }
 
-pub fn create_gateway_metadata(
-    name: &str,
-    remote: Option<&RemoteOptions>,
-    port: u16,
-) -> GatewayMetadata {
-    create_gateway_metadata_with_host(name, remote, port, None, false)
+/// Storage layer that provides a gateway metadata record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatewayMetadataSource {
+    /// Per-user metadata under `$XDG_CONFIG_HOME/openshell/gateways`.
+    User,
+    /// Installer-provided metadata under the system gateway registry.
+    System,
 }
 
-/// Create gateway metadata, optionally overriding the gateway host.
-///
-/// When `gateway_host` is `Some`, that value is used as the host portion of
-/// `gateway_endpoint` instead of the default (`127.0.0.1` for local gateways,
-/// or the resolved SSH host for remote gateways).
-///
-/// When `disable_tls` is `true`, the gateway endpoint uses the `http://`
-/// scheme instead of `https://`.  This must match the server configuration
-/// so that the CLI connects with the correct protocol.
-pub fn create_gateway_metadata_with_host(
-    name: &str,
-    remote: Option<&RemoteOptions>,
-    port: u16,
-    gateway_host: Option<&str>,
-    disable_tls: bool,
-) -> GatewayMetadata {
-    let scheme = if disable_tls { "http" } else { "https" };
-
-    let (gateway_endpoint, is_remote, remote_host, resolved_host) = remote.map_or_else(
-        || {
-            let host = gateway_host.map_or_else(
-                || local_gateway_host().unwrap_or_else(|| "127.0.0.1".to_string()),
-                String::from,
-            );
-            (format!("{scheme}://{host}:{port}"), false, None, None)
-        },
-        |opts| {
-            // Extract the host portion from the SSH destination, then resolve it
-            // via `ssh -G` to get the actual hostname/IP (handles SSH config aliases).
-            let ssh_host = extract_host_from_ssh_destination(&opts.destination);
-            let resolved = resolve_ssh_hostname(&ssh_host);
-            let host = gateway_host.unwrap_or(&resolved);
-            let endpoint = format!("{scheme}://{host}:{port}");
-            (
-                endpoint,
-                true,
-                Some(opts.destination.clone()),
-                Some(resolved),
-            )
-        },
-    );
-
-    GatewayMetadata {
-        name: name.to_string(),
-        gateway_endpoint,
-        is_remote,
-        gateway_port: port,
-        remote_host,
-        resolved_host,
-        auth_mode: None,
-        edge_team_domain: None,
-        edge_auth_url: None,
+impl GatewayMetadataSource {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::System => "system",
+        }
     }
 }
 
-pub fn local_gateway_host() -> Option<String> {
-    std::env::var("DOCKER_HOST")
-        .ok()
-        .and_then(|value| local_gateway_host_from_docker_host(&value))
+#[derive(Debug, Clone)]
+pub struct ListedGateway {
+    pub metadata: GatewayMetadata,
+    pub source: GatewayMetadataSource,
 }
 
-pub fn local_gateway_host_from_docker_host(docker_host: &str) -> Option<String> {
-    let target = docker_host.strip_prefix("tcp://")?;
-    let authority = target.split('/').next()?;
-    if authority.is_empty() {
-        return None;
-    }
-
-    let host = authority
-        .strip_prefix('[')
-        .map_or_else(
-            || authority.split(':').next().unwrap_or(""),
-            |rest| rest.split(']').next().unwrap_or(""),
-        )
-        .trim();
-
-    if host.is_empty() || host == "localhost" || host == "127.0.0.1" || host == "::1" {
-        return None;
-    }
-
-    Some(host.to_string())
+fn user_gateway_metadata_path(name: &str) -> Result<PathBuf> {
+    Ok(user_gateway_dir(name)?.join("metadata.json"))
 }
 
-fn stored_metadata_path(name: &str) -> Result<PathBuf> {
-    Ok(gateways_dir()?.join(name).join("metadata.json"))
+fn system_gateway_metadata_path(name: &str) -> Result<PathBuf> {
+    Ok(system_gateway_dir(name)?.join("metadata.json"))
+}
+
+fn resolve_gateway_metadata_path(name: &str) -> Result<Option<(PathBuf, GatewayMetadataSource)>> {
+    let user = user_gateway_metadata_path(name)?;
+    if user_entry_shadows_system(&user) {
+        return Ok(Some((user, GatewayMetadataSource::User)));
+    }
+
+    let system = system_gateway_metadata_path(name)?;
+    if system.exists() {
+        return Ok(Some((system, GatewayMetadataSource::System)));
+    }
+
+    Ok(None)
+}
+
+fn parse_gateway_metadata(path: &Path) -> Result<GatewayMetadata> {
+    let contents = std::fs::read_to_string(path)
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to read metadata from {}", path.display()))?;
+    serde_json::from_str(&contents)
+        .into_diagnostic()
+        .wrap_err("failed to parse gateway metadata")
+}
+fn user_entry_shadows_system(metadata_path: &Path) -> bool {
+    metadata_path.try_exists().unwrap_or(true)
 }
 
 /// Extract the hostname from an SSH destination string.
@@ -153,7 +142,8 @@ pub fn extract_host_from_ssh_destination(destination: &str) -> String {
 
     // Handle user@host format
     dest.find('@')
-        .map_or_else(|| dest.to_string(), |at_pos| dest[at_pos + 1..].to_string())
+        .and_then(|at_pos| dest.get(at_pos + 1..))
+        .map_or_else(|| dest.to_string(), ToString::to_string)
 }
 
 /// Resolve an SSH host alias to the actual hostname or IP address.
@@ -205,7 +195,7 @@ pub fn resolve_ssh_hostname(host: &str) -> String {
 }
 
 pub fn store_gateway_metadata(name: &str, metadata: &GatewayMetadata) -> Result<()> {
-    let path = stored_metadata_path(name)?;
+    let path = user_gateway_metadata_path(name)?;
     ensure_parent_dir_restricted(&path)?;
     let contents = serde_json::to_string_pretty(metadata)
         .into_diagnostic()
@@ -216,14 +206,22 @@ pub fn store_gateway_metadata(name: &str, metadata: &GatewayMetadata) -> Result<
     Ok(())
 }
 
+/// Return whether a gateway metadata record would resolve from user or system config.
+pub fn gateway_metadata_source(name: &str) -> Result<Option<GatewayMetadataSource>> {
+    Ok(resolve_gateway_metadata_path(name)?.map(|(_, source)| source))
+}
+
 pub fn load_gateway_metadata(name: &str) -> Result<GatewayMetadata> {
-    let path = stored_metadata_path(name)?;
-    let contents = std::fs::read_to_string(&path)
-        .into_diagnostic()
-        .wrap_err_with(|| format!("failed to read metadata from {}", path.display()))?;
-    serde_json::from_str(&contents)
-        .into_diagnostic()
-        .wrap_err("failed to parse gateway metadata")
+    let primary = user_gateway_metadata_path(name)?;
+    let system = system_gateway_metadata_path(name)?;
+    let Some((path, _source)) = resolve_gateway_metadata_path(name)? else {
+        return Err(miette::miette!(
+            "no metadata found for gateway '{name}' (looked in {} and {})",
+            primary.display(),
+            system.display(),
+        ));
+    };
+    parse_gateway_metadata(&path)
 }
 
 /// Load gateway metadata if available.
@@ -233,7 +231,8 @@ pub fn get_gateway_metadata(name: &str) -> Option<GatewayMetadata> {
 
 /// Save the active gateway name to persistent storage.
 pub fn save_active_gateway(name: &str) -> Result<()> {
-    let path = active_gateway_path()?;
+    validated_gateway_name(name)?;
+    let path = user_active_gateway_path()?;
     ensure_parent_dir_restricted(&path)?;
     std::fs::write(&path, name)
         .into_diagnostic()
@@ -241,21 +240,50 @@ pub fn save_active_gateway(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn read_gateway_name(path: &Path) -> Option<String> {
+    let value = read_nonempty_trimmed(path)?;
+    match validated_gateway_name(&value) {
+        Ok(_) => Some(value),
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "ignoring invalid active gateway name");
+            None
+        }
+    }
+}
+fn read_nonempty_trimmed(path: &Path) -> Option<String> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    let value = contents.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// Load the per-user active gateway name from persistent storage.
+///
+/// Returns `None` if no user-scoped active gateway has been set.
+pub fn load_user_active_gateway() -> Option<String> {
+    user_active_gateway_path()
+        .ok()
+        .as_deref()
+        .and_then(read_gateway_name)
+}
+
 /// Load the active gateway name from persistent storage.
 ///
-/// Returns `None` if no active gateway has been set.
+/// Returns `None` if no active gateway has been set. Falls back to the
+/// system-level active gateway file when no per-user selection exists, so
+/// installer-provided defaults can take effect on a fresh system.
 pub fn load_active_gateway() -> Option<String> {
-    let path = active_gateway_path().ok()?;
-    let contents = std::fs::read_to_string(&path).ok()?;
-    let name = contents.trim().to_string();
-    if name.is_empty() { None } else { Some(name) }
+    load_user_active_gateway().or_else(|| read_gateway_name(&system_active_gateway_path()))
 }
 
 /// Save the last-used sandbox name for a gateway to persistent storage.
-pub fn save_last_sandbox(gateway: &str, sandbox: &str) -> Result<()> {
+///
+/// The workspace is stored alongside the name so that `load_last_sandbox`
+/// only returns a sandbox that belongs to the requested workspace.
+pub fn save_last_sandbox(gateway: &str, workspace: &str, sandbox: &str) -> Result<()> {
     let path = last_sandbox_path(gateway)?;
     ensure_parent_dir_restricted(&path)?;
-    std::fs::write(&path, sandbox)
+    let content = format!("{workspace}\n{sandbox}");
+    std::fs::write(&path, content)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to write last sandbox to {}", path.display()))?;
     Ok(())
@@ -263,49 +291,121 @@ pub fn save_last_sandbox(gateway: &str, sandbox: &str) -> Result<()> {
 
 /// Load the last-used sandbox name for a gateway from persistent storage.
 ///
-/// Returns `None` if no last sandbox has been set.
-pub fn load_last_sandbox(gateway: &str) -> Option<String> {
-    let path = last_sandbox_path(gateway).ok()?;
-    let contents = std::fs::read_to_string(&path).ok()?;
-    let name = contents.trim().to_string();
-    if name.is_empty() { None } else { Some(name) }
+/// Returns the sandbox name only if the stored workspace matches the
+/// requested workspace. Returns `None` if no last sandbox has been set
+/// or the workspace does not match.
+pub fn load_last_sandbox(gateway: &str, workspace: &str) -> Option<String> {
+    let content = last_sandbox_path(gateway)
+        .ok()
+        .as_deref()
+        .and_then(read_nonempty_trimmed)?;
+    let mut lines = content.lines();
+    let stored_workspace = lines.next()?.trim();
+    let sandbox = lines.next().map(str::trim).filter(|s| !s.is_empty())?;
+    if stored_workspace == workspace {
+        Some(sandbox.to_string())
+    } else {
+        None
+    }
 }
 
-/// List all gateways that have stored metadata.
+/// Clear the last-used sandbox record for a gateway if it matches the given
+/// workspace and name.
 ///
-/// Scans `$XDG_CONFIG_HOME/openshell/gateways/` for subdirectories containing
-/// `metadata.json` and returns the parsed metadata for each.
-pub fn list_gateways() -> Result<Vec<GatewayMetadata>> {
-    let dir = gateways_dir()?;
-    if !dir.exists() {
-        return Ok(Vec::new());
+/// This should be called after a sandbox is deleted so that subsequent commands
+/// don't try to connect to a sandbox that no longer exists.
+pub fn clear_last_sandbox_if_matches(gateway: &str, workspace: &str, sandbox: &str) {
+    if let Some(current) = load_last_sandbox(gateway, workspace)
+        && current == sandbox
+        && let Ok(path) = last_sandbox_path(gateway)
+    {
+        let _ = std::fs::remove_file(path);
     }
+}
 
+/// List all gateways that have stored metadata, along with the config layer
+/// that supplied each record.
+pub fn list_gateways_with_source() -> Result<Vec<ListedGateway>> {
     let mut gateways = Vec::new();
-    let entries = std::fs::read_dir(&dir)
-        .into_diagnostic()
-        .wrap_err_with(|| format!("failed to read directory {}", dir.display()))?;
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    for entry in entries {
-        let entry = entry.into_diagnostic()?;
-        let path = entry.path();
-        // Only consider directories that contain a metadata.json file
-        if path.is_dir() {
-            let gateway_name = entry.file_name().to_string_lossy().to_string();
-            if let Ok(metadata) = load_gateway_metadata(&gateway_name) {
-                gateways.push(metadata);
+    let user_dir = user_gateways_dir()?;
+    if user_dir.exists() {
+        let entries = std::fs::read_dir(&user_dir)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to read directory {}", user_dir.display()))?;
+        for entry in entries {
+            let entry = entry.into_diagnostic()?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+
+            let metadata_path = path.join("metadata.json");
+            if !user_entry_shadows_system(&metadata_path) {
+                continue;
+            }
+
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !seen.insert(name) {
+                continue;
+            }
+
+            if let Ok(metadata) = parse_gateway_metadata(&metadata_path) {
+                gateways.push(ListedGateway {
+                    metadata,
+                    source: GatewayMetadataSource::User,
+                });
             }
         }
     }
 
-    // Sort by name for stable output
-    gateways.sort_by(|a, b| a.name.cmp(&b.name));
+    let system_dir = system_gateways_dir();
+    if system_dir.exists() {
+        let entries = std::fs::read_dir(&system_dir)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to read directory {}", system_dir.display()))?;
+        for entry in entries {
+            let entry = entry.into_diagnostic()?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+
+            let name = entry.file_name().to_string_lossy().to_string();
+            if seen.contains(&name) {
+                continue;
+            }
+
+            let metadata_path = path.join("metadata.json");
+            if let Ok(metadata) = parse_gateway_metadata(&metadata_path) {
+                gateways.push(ListedGateway {
+                    metadata,
+                    source: GatewayMetadataSource::System,
+                });
+            }
+        }
+    }
+
+    gateways.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
     Ok(gateways)
+}
+
+/// List all gateways that have stored metadata.
+///
+/// Scans `$XDG_CONFIG_HOME/openshell/gateways/` and the system registry under
+/// `/etc/openshell/gateways/` (or `OPENSHELL_SYSTEM_GATEWAY_DIR/gateways/`
+/// when set). Per-user entries shadow system entries on name collision.
+pub fn list_gateways() -> Result<Vec<GatewayMetadata>> {
+    Ok(list_gateways_with_source()?
+        .into_iter()
+        .map(|gateway| gateway.metadata)
+        .collect())
 }
 
 /// Remove the active gateway file (used when destroying the active gateway).
 pub fn clear_active_gateway() -> Result<()> {
-    let path = active_gateway_path()?;
+    let path = user_active_gateway_path()?;
     if path.exists() {
         std::fs::remove_file(&path)
             .into_diagnostic()
@@ -316,7 +416,7 @@ pub fn clear_active_gateway() -> Result<()> {
 
 /// Remove gateway metadata file.
 pub fn remove_gateway_metadata(name: &str) -> Result<()> {
-    let path = stored_metadata_path(name)?;
+    let path = user_gateway_metadata_path(name)?;
     if path.exists() {
         std::fs::remove_file(&path)
             .into_diagnostic()
@@ -359,54 +459,8 @@ mod tests {
     }
 
     #[test]
-    fn local_gateway_metadata() {
-        let meta = create_gateway_metadata("test", None, 8080);
-        assert_eq!(meta.name, "test");
-        assert_eq!(meta.gateway_endpoint, "https://127.0.0.1:8080");
-        assert_eq!(meta.gateway_port, 8080);
-        assert!(!meta.is_remote);
-        assert!(meta.remote_host.is_none());
-        assert!(meta.resolved_host.is_none());
-    }
-
-    #[test]
-    fn local_gateway_metadata_custom_port() {
-        let meta = create_gateway_metadata("test", None, 9090);
-        assert_eq!(meta.gateway_endpoint, "https://127.0.0.1:9090");
-        assert_eq!(meta.gateway_port, 9090);
-    }
-
-    #[test]
-    fn local_gateway_host_from_docker_host_tcp_service_name() {
-        let host = local_gateway_host_from_docker_host("tcp://docker:2375");
-        assert_eq!(host.as_deref(), Some("docker"));
-    }
-
-    #[test]
-    fn local_gateway_host_from_docker_host_tcp_loopback() {
-        let host = local_gateway_host_from_docker_host("tcp://127.0.0.1:2375");
-        assert!(host.is_none());
-    }
-
-    #[test]
-    fn local_gateway_host_from_docker_host_unix_socket() {
-        let host = local_gateway_host_from_docker_host("unix:///var/run/docker.sock");
-        assert!(host.is_none());
-    }
-
-    #[test]
-    fn remote_gateway_metadata_has_resolved_host() {
-        let opts = RemoteOptions::new("user@10.0.0.5");
-        let meta = create_gateway_metadata("test", Some(&opts), 8080);
-        assert!(meta.is_remote);
-        assert_eq!(meta.remote_host.as_deref(), Some("user@10.0.0.5"));
-        // When the host is a plain IP, ssh -G should resolve it to itself
-        assert!(meta.resolved_host.is_some());
-        assert_eq!(
-            meta.gateway_endpoint,
-            format!("https://{}:8080", meta.resolved_host.as_ref().unwrap())
-        );
-        assert_eq!(meta.gateway_port, 8080);
+    fn extract_host_user_at_multi_byte_hostname() {
+        assert_eq!(extract_host_from_ssh_destination("user@mülti"), "mülti");
     }
 
     #[test]
@@ -418,9 +472,7 @@ mod tests {
             gateway_port: 8080,
             remote_host: Some("user@openshell-dev".to_string()),
             resolved_host: Some("10.0.0.5".to_string()),
-            auth_mode: None,
-            edge_team_domain: None,
-            edge_auth_url: None,
+            ..Default::default()
         };
         let json = serde_json::to_string(&meta).unwrap();
         let parsed: GatewayMetadata = serde_json::from_str(&json).unwrap();
@@ -444,156 +496,450 @@ mod tests {
         assert!(parsed.resolved_host.is_none());
     }
 
-    #[test]
-    fn local_gateway_metadata_with_gateway_host_override() {
-        let meta = create_gateway_metadata_with_host(
-            "test",
-            None,
-            8080,
-            Some("host.docker.internal"),
-            false,
-        );
-        assert_eq!(meta.name, "test");
-        assert_eq!(meta.gateway_endpoint, "https://host.docker.internal:8080");
-        assert_eq!(meta.gateway_port, 8080);
-        assert!(!meta.is_remote);
-        assert!(meta.remote_host.is_none());
-        assert!(meta.resolved_host.is_none());
-    }
-
-    #[test]
-    fn local_gateway_metadata_with_no_gateway_host_override() {
-        // When gateway_host is None, behaviour matches create_gateway_metadata.
-        let meta = create_gateway_metadata_with_host("test", None, 8080, None, false);
-        assert_eq!(meta.gateway_endpoint, "https://127.0.0.1:8080");
-    }
-
-    #[test]
-    fn local_gateway_metadata_with_tls_disabled() {
-        let meta = create_gateway_metadata_with_host("test", None, 8080, None, true);
-        assert_eq!(meta.gateway_endpoint, "http://127.0.0.1:8080");
-    }
-
-    #[test]
-    fn local_gateway_metadata_with_tls_disabled_and_gateway_host() {
-        let meta = create_gateway_metadata_with_host(
-            "test",
-            None,
-            8080,
-            Some("host.docker.internal"),
-            true,
-        );
-        assert_eq!(meta.gateway_endpoint, "http://host.docker.internal:8080");
-    }
-
-    #[test]
-    fn remote_gateway_metadata_with_tls_disabled() {
-        let opts = RemoteOptions::new("user@10.0.0.5");
-        let meta = create_gateway_metadata_with_host("test", Some(&opts), 8080, None, true);
-        assert!(meta.is_remote);
-        assert!(meta.gateway_endpoint.starts_with("http://"));
-        assert!(!meta.gateway_endpoint.starts_with("https://"));
-    }
-
     // ── last-sandbox persistence ──────────────────────────────────────
 
-    /// Helper: hold the shared XDG test lock, set `XDG_CONFIG_HOME` to a
-    /// tempdir, run `f`, then restore the original value.
-    #[allow(unsafe_code)]
-    fn with_tmp_xdg<F: FnOnce()>(tmp: &std::path::Path, f: F) {
-        let _guard = crate::XDG_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let orig = std::env::var("XDG_CONFIG_HOME").ok();
-        unsafe {
-            std::env::set_var("XDG_CONFIG_HOME", tmp);
-        }
-        f();
-        unsafe {
-            match orig {
-                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-                None => std::env::remove_var("XDG_CONFIG_HOME"),
-            }
-        }
+    /// Run the assertions in a child with an isolated configuration root.
+    fn with_tmp_xdg(tmp: &Path, f: impl FnOnce(&Path)) {
+        crate::test_environment::Environment::new()
+            .set("XDG_CONFIG_HOME", tmp)
+            .remove(crate::paths::SYSTEM_GATEWAY_DIR_ENV)
+            .run(|| {
+                let root = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap());
+                f(&root);
+            });
     }
 
     #[test]
     fn save_and_load_last_sandbox_roundtrip() {
         let tmp = tempfile::tempdir().unwrap();
-        with_tmp_xdg(tmp.path(), || {
-            save_last_sandbox("mygateway", "dev-box").unwrap();
-            assert_eq!(load_last_sandbox("mygateway"), Some("dev-box".to_string()));
+        with_tmp_xdg(tmp.path(), |_| {
+            save_last_sandbox("mygateway", "default", "dev-box").unwrap();
+            assert_eq!(
+                load_last_sandbox("mygateway", "default"),
+                Some("dev-box".to_string())
+            );
         });
     }
 
     #[test]
     fn load_last_sandbox_returns_none_when_not_set() {
         let tmp = tempfile::tempdir().unwrap();
-        with_tmp_xdg(tmp.path(), || {
-            assert_eq!(load_last_sandbox("no-such-gateway"), None);
+        with_tmp_xdg(tmp.path(), |_| {
+            assert_eq!(load_last_sandbox("no-such-gateway", "default"), None);
         });
     }
 
     #[test]
     fn save_last_sandbox_overwrites_previous() {
         let tmp = tempfile::tempdir().unwrap();
-        with_tmp_xdg(tmp.path(), || {
-            save_last_sandbox("g1", "first").unwrap();
-            save_last_sandbox("g1", "second").unwrap();
-            assert_eq!(load_last_sandbox("g1"), Some("second".to_string()));
+        with_tmp_xdg(tmp.path(), |_| {
+            save_last_sandbox("g1", "default", "first").unwrap();
+            save_last_sandbox("g1", "default", "second").unwrap();
+            assert_eq!(
+                load_last_sandbox("g1", "default"),
+                Some("second".to_string())
+            );
         });
     }
 
     #[test]
     fn save_last_sandbox_creates_parent_dirs() {
         let tmp = tempfile::tempdir().unwrap();
-        with_tmp_xdg(tmp.path(), || {
-            // The gateway subdir doesn't exist yet — save should create it.
-            save_last_sandbox("brand-new-gateway", "sb1").unwrap();
+        with_tmp_xdg(tmp.path(), |_| {
+            save_last_sandbox("brand-new-gateway", "default", "sb1").unwrap();
             assert_eq!(
-                load_last_sandbox("brand-new-gateway"),
+                load_last_sandbox("brand-new-gateway", "default"),
                 Some("sb1".to_string())
             );
         });
     }
 
     #[test]
-    fn load_last_sandbox_ignores_whitespace() {
+    fn load_last_sandbox_returns_none_for_legacy_single_line_file() {
         let tmp = tempfile::tempdir().unwrap();
-        with_tmp_xdg(tmp.path(), || {
-            // Write the file manually with surrounding whitespace.
+        with_tmp_xdg(tmp.path(), |_| {
             let path = last_sandbox_path("ws-gateway").unwrap();
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, "  my-sb \n").unwrap();
-            assert_eq!(load_last_sandbox("ws-gateway"), Some("my-sb".to_string()));
+            assert_eq!(load_last_sandbox("ws-gateway", "default"), None);
         });
     }
 
     #[test]
     fn load_last_sandbox_returns_none_for_empty_file() {
         let tmp = tempfile::tempdir().unwrap();
-        with_tmp_xdg(tmp.path(), || {
+        with_tmp_xdg(tmp.path(), |_| {
             let path = last_sandbox_path("empty-gateway").unwrap();
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, "   \n").unwrap();
-            assert_eq!(load_last_sandbox("empty-gateway"), None);
+            assert_eq!(load_last_sandbox("empty-gateway", "default"), None);
         });
     }
 
     #[test]
     fn last_sandbox_is_per_gateway() {
         let tmp = tempfile::tempdir().unwrap();
-        with_tmp_xdg(tmp.path(), || {
-            save_last_sandbox("gateway-a", "sandbox-a").unwrap();
-            save_last_sandbox("gateway-b", "sandbox-b").unwrap();
+        with_tmp_xdg(tmp.path(), |_| {
+            save_last_sandbox("gateway-a", "default", "sandbox-a").unwrap();
+            save_last_sandbox("gateway-b", "default", "sandbox-b").unwrap();
             assert_eq!(
-                load_last_sandbox("gateway-a"),
+                load_last_sandbox("gateway-a", "default"),
                 Some("sandbox-a".to_string())
             );
             assert_eq!(
-                load_last_sandbox("gateway-b"),
+                load_last_sandbox("gateway-b", "default"),
                 Some("sandbox-b".to_string())
             );
+        });
+    }
+
+    #[test]
+    fn last_sandbox_is_workspace_scoped() {
+        let tmp = tempfile::tempdir().unwrap();
+        with_tmp_xdg(tmp.path(), |_| {
+            save_last_sandbox("gw", "alpha", "sb-alpha").unwrap();
+            assert_eq!(
+                load_last_sandbox("gw", "alpha"),
+                Some("sb-alpha".to_string())
+            );
+            assert_eq!(load_last_sandbox("gw", "beta"), None);
+        });
+    }
+
+    // ── system gateway dir fallback ───────────────────────────────────
+
+    /// Run the assertions in a child with isolated user and system roots.
+    /// `user` and `OPENSHELL_SYSTEM_GATEWAY_DIR` at the system config root,
+    fn with_tmp_xdg_and_system(user: &Path, system: &Path, f: impl FnOnce(&Path, &Path)) {
+        crate::test_environment::Environment::new()
+            .set("XDG_CONFIG_HOME", user)
+            .set(crate::paths::SYSTEM_GATEWAY_DIR_ENV, system)
+            .run(|| {
+                let user = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap());
+                let system =
+                    PathBuf::from(std::env::var_os(crate::paths::SYSTEM_GATEWAY_DIR_ENV).unwrap());
+                f(&user, &system);
+            });
+    }
+
+    /// Write a `<gateways-dir>/<name>/metadata.json` file for the given endpoint.
+    fn write_system_metadata(dir: &Path, name: &str, endpoint: &str) {
+        let gw_dir = dir.join(name);
+        std::fs::create_dir_all(&gw_dir).unwrap();
+        let meta = GatewayMetadata {
+            name: name.to_string(),
+            gateway_endpoint: endpoint.to_string(),
+            ..Default::default()
+        };
+        std::fs::write(
+            gw_dir.join("metadata.json"),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn system_gateway_last_sandbox_persists_in_user_config_without_shadowing() {
+        let user = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        with_tmp_xdg_and_system(user.path(), system.path(), |_, system| {
+            write_system_metadata(&system.join("gateways"), "shared", "https://system");
+
+            save_last_sandbox("shared", "default", "sb-123").unwrap();
+
+            assert_eq!(
+                load_last_sandbox("shared", "default"),
+                Some("sb-123".to_string())
+            );
+            assert_eq!(
+                gateway_metadata_source("shared").unwrap(),
+                Some(GatewayMetadataSource::System)
+            );
+            assert_eq!(
+                load_gateway_metadata("shared").unwrap().gateway_endpoint,
+                "https://system"
+            );
+
+            let user_gateway_dir = user_gateway_metadata_path("shared")
+                .unwrap()
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            assert!(user_gateway_dir.join("last_sandbox").exists());
+            assert!(!user_gateway_dir.join("metadata.json").exists());
+        });
+    }
+
+    #[test]
+    fn system_gateway_last_sandbox_creates_user_parent_dir_without_metadata() {
+        let user = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        with_tmp_xdg_and_system(user.path(), system.path(), |_, system| {
+            write_system_metadata(&system.join("gateways"), "shared", "https://system");
+
+            let user_gateway_dir = user_gateway_metadata_path("shared")
+                .unwrap()
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            assert!(!user_gateway_dir.exists());
+
+            save_last_sandbox("shared", "default", "sb-123").unwrap();
+
+            assert!(user_gateway_dir.is_dir());
+            assert_eq!(
+                std::fs::read_to_string(user_gateway_dir.join("last_sandbox")).unwrap(),
+                "default\nsb-123"
+            );
+            assert!(!user_gateway_dir.join("metadata.json").exists());
+            assert_eq!(
+                gateway_metadata_source("shared").unwrap(),
+                Some(GatewayMetadataSource::System)
+            );
+        });
+    }
+
+    #[test]
+    fn clearing_system_gateway_last_sandbox_keeps_system_metadata_visible() {
+        let user = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        with_tmp_xdg_and_system(user.path(), system.path(), |_, system| {
+            write_system_metadata(&system.join("gateways"), "shared", "https://system");
+            save_last_sandbox("shared", "default", "sb-123").unwrap();
+
+            clear_last_sandbox_if_matches("shared", "default", "sb-123");
+
+            assert_eq!(load_last_sandbox("shared", "default"), None);
+            let gateways = list_gateways_with_source().unwrap();
+            assert_eq!(gateways.len(), 1);
+            assert_eq!(gateways[0].metadata.name, "shared");
+            assert_eq!(gateways[0].source, GatewayMetadataSource::System);
+            assert_eq!(gateways[0].metadata.gateway_endpoint, "https://system");
+        });
+    }
+    #[test]
+    fn load_user_active_gateway_does_not_fall_back_to_system_dir() {
+        let user = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        with_tmp_xdg_and_system(user.path(), system.path(), |_, system| {
+            std::fs::write(system.join("active_gateway"), "from-system").unwrap();
+            assert_eq!(load_user_active_gateway(), None);
+        });
+    }
+    #[test]
+    fn load_active_gateway_falls_back_to_system_dir() {
+        let user = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        with_tmp_xdg_and_system(user.path(), system.path(), |_, system| {
+            std::fs::write(system.join("active_gateway"), "from-system").unwrap();
+            assert_eq!(load_active_gateway(), Some("from-system".to_string()));
+        });
+    }
+
+    #[test]
+    fn load_active_gateway_prefers_user_over_system() {
+        let user = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        with_tmp_xdg_and_system(user.path(), system.path(), |_, system| {
+            save_active_gateway("from-user").unwrap();
+            std::fs::write(system.join("active_gateway"), "from-system").unwrap();
+            assert_eq!(load_active_gateway(), Some("from-user".to_string()));
+        });
+    }
+
+    #[test]
+    fn load_gateway_metadata_falls_back_to_system_dir() {
+        let user = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        with_tmp_xdg_and_system(user.path(), system.path(), |_, system| {
+            write_system_metadata(&system.join("gateways"), "sys-gw", "unix:///tmp/sys.sock");
+            let meta = load_gateway_metadata("sys-gw").unwrap();
+            assert_eq!(meta.name, "sys-gw");
+            assert_eq!(meta.gateway_endpoint, "unix:///tmp/sys.sock");
+        });
+    }
+
+    #[test]
+    fn gateway_metadata_source_reports_user_system_and_missing() {
+        let user = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        with_tmp_xdg_and_system(user.path(), system.path(), |_, system| {
+            write_system_metadata(&system.join("gateways"), "sys-gw", "unix:///tmp/sys.sock");
+            assert_eq!(
+                gateway_metadata_source("sys-gw").unwrap(),
+                Some(GatewayMetadataSource::System)
+            );
+
+            let user_meta = GatewayMetadata {
+                name: "user-gw".to_string(),
+                gateway_endpoint: "https://user-endpoint".to_string(),
+                ..Default::default()
+            };
+            store_gateway_metadata("user-gw", &user_meta).unwrap();
+            assert_eq!(
+                gateway_metadata_source("user-gw").unwrap(),
+                Some(GatewayMetadataSource::User)
+            );
+
+            assert_eq!(gateway_metadata_source("missing").unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn load_gateway_metadata_error_mentions_both_search_paths() {
+        let user = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        with_tmp_xdg_and_system(user.path(), system.path(), |user, system| {
+            let err = load_gateway_metadata("missing").unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("missing"), "expected name in error: {msg}");
+            assert!(
+                msg.contains(user.to_str().unwrap()),
+                "expected user path in error: {msg}"
+            );
+            assert!(
+                msg.contains(system.to_str().unwrap()),
+                "expected system path in error: {msg}"
+            );
+        });
+    }
+
+    #[test]
+    fn load_gateway_metadata_prefers_user_over_system() {
+        let user = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        with_tmp_xdg_and_system(user.path(), system.path(), |_, system| {
+            let user_meta = GatewayMetadata {
+                name: "shared".to_string(),
+                gateway_endpoint: "https://user-endpoint".to_string(),
+                ..Default::default()
+            };
+            store_gateway_metadata("shared", &user_meta).unwrap();
+            write_system_metadata(
+                &system.join("gateways"),
+                "shared",
+                "https://system-endpoint",
+            );
+            let meta = load_gateway_metadata("shared").unwrap();
+            assert_eq!(meta.gateway_endpoint, "https://user-endpoint");
+        });
+    }
+
+    #[test]
+    fn list_gateways_merges_user_and_system() {
+        let user = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        with_tmp_xdg_and_system(user.path(), system.path(), |_, system| {
+            let user_meta = GatewayMetadata {
+                name: "alpha".to_string(),
+                gateway_endpoint: "https://alpha".to_string(),
+                ..Default::default()
+            };
+            store_gateway_metadata("alpha", &user_meta).unwrap();
+            write_system_metadata(&system.join("gateways"), "beta", "https://beta");
+            let gateways = list_gateways_with_source().unwrap();
+            assert_eq!(gateways.len(), 2);
+            assert_eq!(gateways[0].metadata.name, "alpha");
+            assert_eq!(gateways[0].source, GatewayMetadataSource::User);
+            assert_eq!(gateways[1].metadata.name, "beta");
+            assert_eq!(gateways[1].source, GatewayMetadataSource::System);
+        });
+    }
+
+    #[test]
+    fn list_gateways_user_shadows_system_on_collision() {
+        let user = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        with_tmp_xdg_and_system(user.path(), system.path(), |_, system| {
+            let user_meta = GatewayMetadata {
+                name: "local-vm".to_string(),
+                gateway_endpoint: "https://user-override".to_string(),
+                ..Default::default()
+            };
+            store_gateway_metadata("local-vm", &user_meta).unwrap();
+            write_system_metadata(&system.join("gateways"), "local-vm", "unix:///tmp/sys.sock");
+            let gateways = list_gateways_with_source().unwrap();
+            assert_eq!(gateways.len(), 1);
+            assert_eq!(
+                gateways[0].metadata.gateway_endpoint,
+                "https://user-override"
+            );
+            assert_eq!(gateways[0].source, GatewayMetadataSource::User);
+        });
+    }
+
+    #[test]
+    fn list_gateways_invalid_user_entry_still_shadows_system() {
+        let user = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        with_tmp_xdg_and_system(user.path(), system.path(), |_, system| {
+            let user_metadata_path = user_gateway_metadata_path("shared").unwrap();
+            std::fs::create_dir_all(user_metadata_path.parent().unwrap()).unwrap();
+            std::fs::write(&user_metadata_path, "{not-json").unwrap();
+
+            write_system_metadata(&system.join("gateways"), "shared", "https://system");
+
+            let gateways = list_gateways_with_source().unwrap();
+            assert!(gateways.is_empty());
+        });
+    }
+    #[test]
+    fn list_gateways_empty_user_dir_does_not_hide_system() {
+        let user = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        with_tmp_xdg_and_system(user.path(), system.path(), |_, system| {
+            let user_meta = GatewayMetadata {
+                name: "shared".to_string(),
+                gateway_endpoint: "https://user".to_string(),
+                ..Default::default()
+            };
+            store_gateway_metadata("shared", &user_meta).unwrap();
+            remove_gateway_metadata("shared").unwrap();
+
+            let user_gateway_dir = user_gateway_metadata_path("shared")
+                .unwrap()
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            assert!(user_gateway_dir.is_dir());
+            assert!(!user_gateway_dir.join("metadata.json").exists());
+
+            write_system_metadata(&system.join("gateways"), "shared", "https://system");
+
+            let gateways = list_gateways_with_source().unwrap();
+            assert_eq!(gateways.len(), 1);
+            assert_eq!(gateways[0].metadata.gateway_endpoint, "https://system");
+            assert_eq!(gateways[0].source, GatewayMetadataSource::System);
+        });
+    }
+
+    #[test]
+    fn gateway_names_must_be_single_path_components() {
+        let user = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        with_tmp_xdg_and_system(user.path(), system.path(), |_, _| {
+            let meta = GatewayMetadata {
+                name: "shared".to_string(),
+                gateway_endpoint: "https://example.com".to_string(),
+                ..Default::default()
+            };
+            assert!(store_gateway_metadata("../escape", &meta).is_err());
+            assert!(load_gateway_metadata("../escape").is_err());
+            assert!(save_last_sandbox("../escape", "default", "sb-123").is_err());
+            assert!(save_active_gateway("../escape").is_err());
+        });
+    }
+
+    #[test]
+    fn load_active_gateway_ignores_invalid_user_name_and_falls_back_to_system() {
+        let user = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        with_tmp_xdg_and_system(user.path(), system.path(), |user, system| {
+            std::fs::write(user.join("active_gateway"), "../escape").unwrap();
+            std::fs::write(system.join("active_gateway"), "system-default").unwrap();
+
+            assert_eq!(load_user_active_gateway(), None);
+            assert_eq!(load_active_gateway(), Some("system-default".to_string()));
         });
     }
 }

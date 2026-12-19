@@ -1,21 +1,90 @@
 # Testing
 
+## How E2E testing works
+
+E2E tests run against a real OpenShell gateway. You can run them against your
+own deployment or use the same environments as CI.
+
+- [testkit](tests/testkit/README.md) wraps a normal Rust test with
+  `#[testkit::test]`. It injects a `Context` connected to a gateway and provides
+  helpers for common operations like creating sandboxes, running commands,
+  and cleaning up resources. These helpers wrap the Rust SDK and the `openshell` CLI.
+- The environment provides a running gateway and any services a test needs.
+  Tests learn about their environment through environment variables. For example,
+  a test that checks OpenTelemetry traces expects the environment to deploy a
+  collector and configure the gateway to export traces to it. The test uses a
+  [support crate](tests/support/README.md) to read the collector's output.
+  It doesn't deploy the collector itself.
+- [tmachine](tests/tmachine/README.md) creates these environments. It provisions
+  a virtual machine, sets up dependencies, installs OpenShell, and publishes
+  the environment variables. It knows nothing about which tests will run.
+- [openshell-test-runner](tests/runner/README.md) brings the two together.
+  It uses tmachine to provision an environment, runs the selected testkit suite
+  inside it with nextest, and collects the results.
+- The [CI matrix](tests/suites/ci-matrix.yaml) defines which suites run in which
+  environments. Each row pairs a suite with an environment and an installer.
+  CI uses the same runner you can use locally.
+
+The contract between a test and its environment is a set of environment
+variables. Any environment that satisfies that contract can run the test,
+regardless of how it was provisioned.
+
+## Adding a test
+
+| What do you need to check? | Where to add it |
+|---|---|
+| Behavior you can check without a live gateway | [Crate test](#rust-tests) |
+| Public behavior every driver must support with default settings | [Conformance](tests/suites/conformance/README.md) |
+| A capability, service or setting | [Feature package](tests/suites/features/README.md) named for that requirement |
+| Kubernetes-specific behavior | [Kubernetes driver suite](tests/suites/drivers/README.md) |
+| Docker, Podman or VM driver behavior | [Desktop driver suites](https://github.com/ai-openshell/desktop/tree/main/tests/suites/drivers) |
+| State survives a disruption the runner applies between `seed` and `verify` | [Continuity](tests/suites/continuity/README.md) |
+| The test itself changes shared settings or disrupts a service | [Destructive](tests/suites/destructive/README.md) |
+
+### Sharing a gateway
+
+Conformance, driver and most feature tests share a gateway. Use `cx.name` for
+unique names and limit assertions and cleanup to resources the test owns.
+Continuity and destructive runs need exclusive access. So does
+[gateway session migration](tests/suites/features/gateway-session-migration/README.md),
+which scales and rolls the gateway. Running one worker
+doesn't prevent another run from using the same gateway.
+
+See [Writing a test](tests/testkit/README.md#writing-a-test) for a Rust example.
+
+## Validating a new test
+
+For this `host-gateway` test, make the [Python workload image](tests/workload/README.md)
+available to your [local gateway](tests/testkit/README.md#running-against-a-gateway).
+Sandboxes must be able to reach the machine running the test at
+`host.openshell.internal`.
+
+```shell
+cargo nextest run --locked --manifest-path tests/suites/features/Cargo.toml \
+  -p host-gateway -E 'test(python_sandbox_reaches_host_server)'
+```
+
+Then use [Nix](CONTRIBUTING.md#nix-setup) on Linux with KVM or macOS with
+Hypervisor framework. Guests must match the host architecture. Build the
+installer inputs, then run the same test in a VM. `--keep` leaves it running
+until you press Enter.
+
+```shell
+nix run .#build-artifacts
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite features/host-gateway --environment ubuntu-k3s --installer k3s \
+  --filter 'test(python_sandbox_reaches_host_server)' --keep
+```
+
+For a new package, environment or installer, [run without the matrix](tests/runner/README.md#run-without-the-matrix)
+first. Then [check or add the CI row](tests/runner/README.md#adding-a-ci-row)
+and request the `test:e2e` label on the PR. Core runs testkit suites on k3s and boot checks on Ubuntu, Fedora, Docker and Podman.
+
 ## Running Tests
 
-```bash
-mise run test          # Rust + Python unit tests
-mise run e2e           # End-to-end tests (requires a running cluster)
+```shell
+mise run test          # Rust unit tests and Python script tests
 mise run ci            # Everything: lint, compile checks, and tests
-```
-
-## Test Layout
-
-```
-crates/*/src/          # Inline #[cfg(test)] modules
-crates/*/tests/        # Rust integration tests
-python/openshell/      # Python unit tests (*_test.py suffix)
-e2e/python/            # Python E2E tests (test_*.py prefix)
-e2e/rust/              # Rust CLI E2E tests
 ```
 
 ## Rust Tests
@@ -42,129 +111,119 @@ mod tests {
 
 Run Rust tests only:
 
-```bash
+```shell
 mise run test:rust     # cargo test --workspace
 ```
 
-## Python Unit Tests
+Rust validation checks tracked Cargo lockfiles; run `mise run rust:lockfiles:check` to check them directly. If one is stale, refresh it with Cargo using its adjacent manifest, review the diff, and commit the update.
 
-Python unit tests use the `*_test.py` suffix convention (not `test_*` prefix)
-and live alongside the source in `python/openshell/`. They use mock-based
-patterns with fake gRPC stubs:
+### TCP ports in tests
 
-```python
-def test_exec_python_serializes_callable_payload() -> None:
-    stub = _FakeStub()
-    client = _client_with_fake_stub(stub)
+Let test servers bind port `0` and keep the resulting listener alive. Binding a
+temporary listener, reading its port, and dropping it lets a parallel test claim
+the port before the test uses it.
 
-    def add(a: int, b: int) -> int:
-        return a + b
+For a generic connection failure, use destination `127.0.0.1:0`: port zero cannot
+host a TCP listener. The error kind differs by OS, so do not assert a specific
+refusal error. For handshake or acquisition timeouts, keep a listener bound and
+never serve its connections. When a separate process must bind a selected port,
+retry only bind collisions with a fresh port and a bounded attempt count.
 
-    result = client.exec_python("sandbox-1", add, args=(2, 3))
-    assert result.exit_code == 0
+### PostgreSQL-backed tests
+
+Tests that need a real PostgreSQL server, such as advisory-lock concurrency
+across two stores, are `#[ignore]`d and named `postgres_*`. Run them with:
+
+```shell
+mise run test:rust:postgres
 ```
 
-Run Python unit tests only:
+The task starts a disposable PostgreSQL container with Docker or Podman
+(set `CONTAINER_ENGINE` to choose), runs the tests one at a time, and removes
+the container. Each test works in its own temporary schema, except the replay
+and provider refresh lock tests, which use the default schema. To use your own
+disposable database, set `OPENSHELL_TEST_POSTGRES_URL`. The task overrides
+`OPENSHELL_REPLAY_TEST_DATABASE_URL` so legacy tests use that same database.
+Never point it at a database that a running gateway uses: the tests take
+fleet-wide advisory locks.
+Branch Checks runs them on x86_64 Linux.
+Load-sensitive capacity checks are named `bench_postgres_*` instead, so that
+task skips them. Run them on an idle machine with
+`mise run test:rust:postgres:bench`.
 
-```bash
-mise run test:python   # uv run pytest python/
+### Native Windows validation
+
+Start with the [Windows build prerequisites](WINDOWS.md#build) in a checkout
+based on `windows`. Run the lane matching the native host:
+
+```powershell
+# Native x64 host
+mise run --skip-tools windows:lint:x64
+mise run --skip-tools windows:build:x64
+mise run --skip-tools windows:test:x64
+mise run --skip-tools windows:test:unsupported:x64
+
+# Native ARM64 host
+mise run --skip-tools windows:lint:arm64
+mise run --skip-tools windows:build:arm64
+mise run --skip-tools windows:test:arm64
+mise run --skip-tools windows:test:unsupported:arm64
 ```
 
-## E2E Tests
+The test tasks use the CI nextest profile and server test support. They reject
+a target that does not match the host architecture. `windows:ci` is the x64-host
+aggregate, including ARM64 cross-check/build unless explicitly skipped; it
+does not establish native ARM64 test coverage.
 
-E2E tests run against a live cluster. `mise run e2e` deploys changed components
-before running the suite.
+For runtime validation, provision a capable MXC host and build its native
+release binaries first. On x64, run:
 
-### Python E2E (`e2e/python/`)
-
-Tests use the `sandbox` fixture from `conftest.py` to create real sandboxes:
-
-```python
-def test_exec_returns_stdout(sandbox):
-    with sandbox(delete_on_exit=True) as sb:
-        result = sb.exec(["echo", "hello"])
-        assert result.exit_code == 0
-        assert "hello" in result.stdout
+```powershell
+mise run --skip-tools windows:test:mxc-real:x64
+mise run --skip-tools windows:e2e:mxc
 ```
 
-#### `Sandbox.exec_python`
+Use `windows:test:mxc-real:arm64` on ARM64. The real-runtime unit tests can
+report `SKIP` when the executor or backend is absent; E2E returns nonzero
+when required runtime coverage is missing. Report passed, failed, and
+skipped/ignored executions separately, including why any probe gated coverage.
+Passing E2E does not qualify the [known Windows enforcement gaps](WINDOWS.md#runtime-and-current-limits).
+See the [Windows test task definitions](https://github.com/ai-openshell/openshell/blob/windows/tasks/windows.toml)
+for boundary, loopback, network, and audit suites.
 
-`exec_python` serializes a Python callable with `cloudpickle`, sends it to the
-sandbox, and returns the result. Because cloudpickle serializes module-level
-functions by reference (which fails inside the sandbox), use one of these
-patterns:
+Use `mise run --skip-tools pre-commit` with the existing Rust/MSVC toolchain.
+Windows now checks tracked Cargo lockfiles through PowerShell rather than
+skipping them.
 
-**Closures from factory functions:**
+Windows token-file tests explicitly skip POSIX
+mode-bit assertions; those skips do not establish Windows ACL protection.
+Use a checkout with LF text files when running Unix-shell fixture checks.
 
-```python
-def _make_adder():
-    def add(a, b):
-        return a + b
-    return add
+## Python Script Tests
 
-def test_addition(sandbox):
-    with sandbox(delete_on_exit=True) as sb:
-        result = sb.exec_python(_make_adder(), args=(2, 3))
-        assert result.stdout.strip() == "5"
-```
+Tests for the repository's Python scripts use the `*_test.py` suffix and live
+next to the script they test. `mise run test:python-scripts` runs the release,
+test-guest gateway config, and license header script tests; other script tests
+have their own `test:*` tasks in `tasks/test.toml`.
 
-**Bound methods on local classes:**
+## Testing exposed services
 
-```python
-def test_multiply(sandbox):
-    class Calculator:
-        def multiply(self, a, b):
-            return a * b
+Exposed service URLs use virtual hostnames for gateway routing. Host-side tests
+must connect the TCP socket directly to a reachable gateway listener address,
+normally loopback, and send the service URL authority in the HTTP `Host`
+header. Do not resolve `*.openshell.localhost`; resolver support for arbitrary
+`.localhost` subdomains varies across local and CI environments.
 
-    with sandbox(delete_on_exit=True) as sb:
-        result = sb.exec_python(Calculator().multiply, args=(6, 7))
-        assert result.stdout.strip() == "42"
-```
+Treat the advertised service URL scheme as authoritative. For HTTPS, use the
+virtual service hostname for TLS SNI and the configured gateway trust roots.
+When the listener requires mTLS, present the active gateway client identity
+from `$XDG_CONFIG_HOME/openshell/gateways/$OPENSHELL_GATEWAY/mtls/`. Do not
+downgrade an HTTPS service URL to plaintext when dialing loopback. Parse the
+URL and load TLS material before entering a readiness loop so permanent
+configuration errors fail immediately. Retry only transient connection failures
+and documented readiness responses, and include the last observation in timeout
+diagnostics.
 
-#### Shared Fixtures (`e2e/python/conftest.py`)
-
-| Fixture | Scope | Purpose |
-|---|---|---|
-| `sandbox_client` | session | gRPC client connected to the active cluster |
-| `sandbox` | function | Factory returning a `Sandbox` context manager |
-| `inference_client` | session | Client for managing inference routes |
-| `mock_inference_route` | session | Creates a mock OpenAI-protocol route for tests |
-
-### Rust CLI E2E (`e2e/rust/`)
-
-Rust-based e2e tests that exercise the `openshell` CLI binary as a subprocess.
-They live in the `openshell-e2e` crate and use a shared harness for sandbox
-lifecycle management, output parsing, and cleanup.
-
-Tests:
-
-- `tests/custom_image.rs` — custom Docker image build and sandbox run
-- `tests/sync.rs` — bidirectional file sync round-trip (including large files)
-- `tests/port_forward.rs` — TCP port forwarding through a sandbox
-
-Run all CLI e2e tests:
-
-```bash
-mise run e2e:rust
-```
-
-Run a single test directly with cargo:
-
-```bash
-cargo test --manifest-path e2e/rust/Cargo.toml --features e2e --test sync
-```
-
-The harness (`e2e/rust/src/harness/`) provides:
-
-| Module | Purpose |
-|---|---|
-| `binary` | Builds and resolves the `openshell` binary from the workspace |
-| `sandbox` | `SandboxGuard` RAII type — creates sandboxes and deletes them on drop |
-| `output` | ANSI stripping and field extraction from CLI output |
-| `port` | `wait_for_port()` and `find_free_port()` for TCP testing |
-
-## Environment Variables
-
-| Variable | Purpose |
-|---|---|
-| `OPENSHELL_GATEWAY` | Override active gateway name for E2E tests |
+When more than one test needs this behavior, put the transport in `testkit`
+and require callers to use it instead of duplicating DNS, HTTP `Host`, TLS SNI,
+and mTLS handling.
